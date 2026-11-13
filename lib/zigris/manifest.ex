@@ -138,7 +138,7 @@ defmodule Zigris.Manifest do
           "name" => Map.get(f, "name"),
           "args" => Map.get(f, "args", []),
           "return" => Map.get(f, "return"),
-          "errors" => Map.get(f, "errors", [])
+          "errors" => f |> Map.get("errors", []) |> Enum.sort()
         }
       end)
 

@@ -105,14 +105,11 @@ defmodule Zigris.Policy do
   def from_manifest(other), do: {:error, {:invalid_manifest_policy, other}}
 
   @doc """
-  Verifies that a worker's requested policy is fully permitted by the host policy
-  and that the requested enforcement mode is supported on the current host.
+  Verifies that a worker's requested policy is fully permitted by the host policy.
+  Note: when `enforcement: :kernel` is configured with `base: :pure`, runtime OS
+  Landlock verification is additionally enforced during `Zigris.Session` handshake.
   """
   @spec check_allowed(t(), t()) :: :ok | {:error, term()}
-  def check_allowed(%__MODULE__{enforcement: :kernel}, _worker_policy) do
-    {:error, {:enforcement_unavailable, :kernel_sandbox_unsupported}}
-  end
-
   def check_allowed(%__MODULE__{base: :unrestricted}, _worker_policy), do: :ok
 
   def check_allowed(%__MODULE__{base: :pure}, %__MODULE__{base: :unrestricted}) do

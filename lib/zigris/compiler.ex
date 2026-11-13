@@ -71,8 +71,15 @@ defmodule Zigris.Compiler do
       File.mkdir_p!(out_dir)
       File.mkdir_p!(zig_cache_dir)
 
+      variant_suffix =
+        cond do
+          is_atom(opts[:profile]) and not is_nil(opts[:profile]) -> Atom.to_string(opts[:profile])
+          is_binary(cpu) -> "#{target_label}_#{binary_part(build_key, 0, 8)}"
+          true -> target_label
+        end
+
       binary_path =
-        Path.join(out_dir, "#{base_name}_#{target_label}_#{optimize}#{exe_ext}")
+        Path.join(out_dir, "#{base_name}_#{variant_suffix}_#{optimize}#{exe_ext}")
 
       required_features = parse_cpu_features(cpu)
 

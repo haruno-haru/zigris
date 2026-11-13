@@ -1,8 +1,15 @@
 const std = @import("std");
 const builtin = @import("builtin");
 const build_meta = @import("build_meta");
+pub const os = @import("os.zig");
 pub const wire = @import("wire.zig");
 pub const crash = @import("crash.zig");
+pub const sandbox = @import("sandbox.zig");
+pub const shm = @import("shm.zig");
+
+pub const ShmSlice = shm.ShmSlice;
+pub const ShmOut = shm.ShmOut;
+pub const DmaBufFd = shm.DmaBufFd;
 
 /// Security policy declared by a Zigris worker module.
 /// Defaults to `Policy.pure` (deny-by-default) when omitted by user code.
@@ -27,7 +34,6 @@ pub const Policy = struct {
     pub const unrestricted: Policy = .{ .base = .unrestricted, .grants = &.{} };
 };
 
-/// Opaque generational handle returned to Elixir and passed back into Zig calls.
 pub fn Handle(comptime T: type) type {
     return struct {
         pub const __zigris_handle_marker = true;
@@ -76,11 +82,14 @@ pub const HandleTable = struct {
     pub fn deinit(self: *HandleTable) void {
         for (self.entries.items) |*e| {
             if (e.active) {
-                if (e.deinit_fn) |dfn| {
-                    if (e.ptr) |p| dfn(self.allocator, p);
-                }
+                const dfn = e.deinit_fn;
+                const p = e.ptr;
                 e.active = false;
                 e.ptr = null;
+                e.deinit_fn = null;
+                if (dfn) |fn_ptr| {
+                    if (p) |raw| fn_ptr(self.allocator, raw);
+                }
             }
         }
         self.entries.deinit(self.allocator);
@@ -131,7 +140,6 @@ pub const HandleTable = struct {
         const tid = typeId(T);
         const dfn = destroyTyped(T);
 
-        // O(1) free-list pop
         if (self.free_head) |idx| {
             const e = &self.entries.items[idx];
             self.free_head = e.next_free;
@@ -177,9 +185,10 @@ pub const HandleTable = struct {
         if (id >= self.entries.items.len) return error.StaleHandle;
         const e = &self.entries.items[id];
         if (!e.active or e.generation != generation) return error.StaleHandle;
-        if (e.deinit_fn) |dfn| {
-            if (e.ptr) |p| dfn(self.allocator, p);
-        }
+        const dfn = e.deinit_fn;
+        const p = e.ptr;
+
+        // Clear entry state BEFORE invoking user deinit to prevent double-free on re-entry
         e.active = false;
         e.ptr = null;
         e.deinit_fn = null;
@@ -188,17 +197,61 @@ pub const HandleTable = struct {
         e.next_free = self.free_head;
         self.free_head = id;
         self.active_count -= 1;
+
+        if (dfn) |fn_ptr| {
+            if (p) |raw| fn_ptr(self.allocator, raw);
+        }
+    }
+};
+
+/// Bounded FIFO buffer storing frames arriving while suspended inside `ctx.callElixir`
+/// so pipelined `DROP_HANDLE`, `SYS_*`, or `CALL` frames are never silently dropped.
+const DeferredFrame = struct {
+    hdr: wire.FrameHeader,
+    body: []u8,
+};
+
+const DeferredQueue = struct {
+    const max_queued: usize = 64;
+
+    allocator: std.mem.Allocator,
+    items: std.ArrayList(DeferredFrame),
+
+    fn init(allocator: std.mem.Allocator) DeferredQueue {
+        return .{ .allocator = allocator, .items = .empty };
+    }
+
+    fn deinit(self: *DeferredQueue) void {
+        for (self.items.items) |f| {
+            if (f.body.len > 0) self.allocator.free(f.body);
+        }
+        self.items.deinit(self.allocator);
+    }
+
+    fn push(self: *DeferredQueue, hdr: wire.FrameHeader, body: []const u8) !void {
+        if (self.items.items.len >= max_queued) return error.FrameQueueOverflow;
+        const owned: []u8 = if (body.len > 0) try self.allocator.dupe(u8, body) else @constCast(&[_]u8{});
+        errdefer if (owned.len > 0) self.allocator.free(owned);
+        try self.items.append(self.allocator, .{ .hdr = hdr, .body = owned });
+    }
+
+    fn popFront(self: *DeferredQueue) ?DeferredFrame {
+        if (self.items.items.len == 0) return null;
+        return self.items.orderedRemove(0);
     }
 };
 
 /// Per-request context passed to exported Zigris worker functions.
-/// - `arena`: request-scoped scratch allocator reset in O(1) after the reply is sent.
-/// - `allocator`: persistent worker allocator matching the allocator passed into Handle `deinit(alloc)`.
 pub const Ctx = struct {
     arena: std.mem.Allocator,
     allocator: std.mem.Allocator,
     handles: *HandleTable,
     req_id: u32,
+    fd_reader: *wire.BufferedReader,
+    cb_seq: *u32,
+    deferred_frames: *DeferredQueue,
+    shm_cleanup: *wire.ShmCleanupList,
+    cancelled: bool = false,
 
     pub fn newHandle(self: *Ctx, value: anytype) !Handle(@TypeOf(value)) {
         return self.handles.create(@TypeOf(value), value);
@@ -210,6 +263,95 @@ pub const Ctx = struct {
 
     pub fn dropHandle(self: *Ctx, comptime T: type, handle: Handle(T)) !void {
         return self.handles.dropTyped(T, handle);
+    }
+
+    pub fn isCancelled(self: *const Ctx) bool {
+        return self.cancelled;
+    }
+
+    /// Allocates a zero-copy sealed shared-memory output buffer (`memfd` on Linux,
+    /// automatic inline fallback on macOS/Windows or stdio-only sessions).
+    /// Registered in the request cleanup list so failed calls never leak FDs or mmaps.
+    pub fn allocShm(self: *Ctx, len: usize) !ShmOut {
+        var out = try shm.Sideband.allocOutput(len, self.arena);
+        self.shm_cleanup.trackOut(out) catch |err| {
+            shm.Sideband.releaseOutput(&out);
+            return err;
+        };
+        return out;
+    }
+
+    /// Streams an asynchronous event frame (`0x30 EVENT`) back to the Elixir caller mid-request.
+    pub fn emit(self: *Ctx, topic: []const u8, payload: []const u8) !void {
+        if (topic.len > std.math.maxInt(u16)) return error.FrameTooLarge;
+        var w = wire.BufferWriter.init(self.arena);
+        try w.beginFrame();
+        try w.writeInt(u16, @intCast(topic.len));
+        try w.writeSlice(topic);
+        try w.writeSlice(payload);
+        if (!w.flushFrame(crash.rpc_out, .event, self.req_id)) {
+            return error.WriteFailed;
+        }
+    }
+
+    /// Synchronously invokes a registered Elixir callback function (`0x31 CALLBACK_CALL`)
+    /// and waits for its `0x32 CALLBACK_REPLY` decoded into `RetT`.
+    /// Payload sent to Elixir: `[parent_req_id: u32][name_len: u16][name][payload_bytes]`.
+    pub fn callElixir(self: *Ctx, comptime RetT: type, name: []const u8, payload: []const u8) !RetT {
+        comptime wire.validateWireType(RetT, isHandleType, .input, true, false);
+        if (name.len > std.math.maxInt(u16)) return error.FrameTooLarge;
+
+        const cb_id = self.cb_seq.*;
+        self.cb_seq.* = if (cb_id == 0xFFFF_FFFF) 1 else cb_id + 1;
+
+        var w = wire.BufferWriter.init(self.arena);
+        try w.beginFrame();
+        try w.writeInt(u32, self.req_id);
+        try w.writeInt(u16, @intCast(name.len));
+        try w.writeSlice(name);
+        try w.writeSlice(payload);
+        if (!w.flushFrame(crash.rpc_out, .callback_call, cb_id)) {
+            return error.WriteFailed;
+        }
+
+        // Wait for matching CALLBACK_REPLY while preserving any interleaved frames in FIFO order
+        var hdr_buf: [wire.header_size]u8 = undefined;
+        while (true) {
+            const got = try self.fd_reader.readExact(&hdr_buf);
+            if (!got) return error.UnexpectedEof;
+            const hdr = try wire.FrameHeader.decode(&hdr_buf);
+
+            const body = try self.arena.alloc(u8, hdr.payload_len);
+            if (hdr.payload_len > 0) {
+                const ok = try self.fd_reader.readExact(body);
+                if (!ok) return error.UnexpectedEof;
+            }
+
+            const ftype = wire.FrameType.fromU8(hdr.frame_type) orelse continue;
+            switch (ftype) {
+                .cancel => {
+                    if (hdr.req_id == self.req_id) {
+                        self.cancelled = true;
+                        return error.Cancelled;
+                    }
+                },
+                .callback_reply => {
+                    if (hdr.req_id != cb_id) continue;
+                    var r = wire.Reader.init(body);
+                    const status = try r.readInt(u8);
+                    if (status == 0) {
+                        const val = try wire.decodeValue(RetT, &r, self.arena, self.shm_cleanup, isHandleType);
+                        if (r.remaining() != 0) return error.TrailingWireBytes;
+                        return val;
+                    } else {
+                        return error.CallbackFailed;
+                    }
+                },
+                else => {
+                    try self.deferred_frames.push(hdr, body);
+                },
+            }
+        }
     }
 };
 
@@ -238,16 +380,16 @@ fn validateExportedFn(comptime Mod: type, comptime decl_name: []const u8) void {
     }
     inline for (finfo.param_types[1..]) |opt_pt| {
         const PT = opt_pt orelse @compileError("Zigris forbids anytype parameters in '" ++ decl_name ++ "'");
-        wire.validateWireType(PT, isHandleType, false);
+        wire.validateWireType(PT, isHandleType, .input, false, true);
     }
     const RT = finfo.return_type orelse @compileError("Zigris requires concrete return type in '" ++ decl_name ++ "'");
     switch (@typeInfo(RT)) {
-        .error_union => |eu| wire.validateWireType(eu.payload, isHandleType, true),
-        else => wire.validateWireType(RT, isHandleType, true),
+        .error_union => |eu| wire.validateWireType(eu.payload, isHandleType, .output, true, true),
+        else => wire.validateWireType(RT, isHandleType, .output, true, true),
     }
 }
 
-fn modulePolicy(comptime Mod: type) Policy {
+pub fn modulePolicy(comptime Mod: type) Policy {
     if (@hasDecl(Mod, "policy")) {
         return Mod.policy;
     }
@@ -283,8 +425,7 @@ fn collectHandleNames(comptime Mod: type) []const []const u8 {
             if (!isExportedRpcFn(Mod, dname)) continue;
             const finfo = @typeInfo(@TypeOf(@field(Mod, dname))).@"fn";
             for (finfo.param_types[1..]) |opt_pt| {
-                const PT = opt_pt.?;
-                names = addHandleNamesFromType(names, PT);
+                names = addHandleNamesFromType(names, opt_pt.?);
             }
             const RT = finfo.return_type.?;
             const PayloadT = switch (@typeInfo(RT)) {
@@ -328,10 +469,26 @@ fn errorSetJsonComptime(comptime RT: type) []const u8 {
             .error_union => |eu| {
                 const es = @typeInfo(eu.error_set).error_set;
                 if (es.error_names) |enames| {
-                    var out: []const u8 = "[";
+                    var sorted: [enames.len][]const u8 = undefined;
                     for (enames, 0..) |ename, i| {
+                        sorted[i] = wire.pascalToSnakeComptime(ename);
+                    }
+                    // Canonical lexicographical sort so inferred error-set order never drifts across targets
+                    var a: usize = 0;
+                    while (a < sorted.len) : (a += 1) {
+                        var b: usize = a + 1;
+                        while (b < sorted.len) : (b += 1) {
+                            if (std.mem.order(u8, sorted[b], sorted[a]) == .lt) {
+                                const tmp = sorted[a];
+                                sorted[a] = sorted[b];
+                                sorted[b] = tmp;
+                            }
+                        }
+                    }
+                    var out: []const u8 = "[";
+                    for (sorted, 0..) |sname, i| {
                         if (i > 0) out = out ++ ",";
-                        out = out ++ wire.jsonEscapeComptime(wire.pascalToSnakeComptime(ename));
+                        out = out ++ wire.jsonEscapeComptime(sname);
                     }
                     return out ++ "]";
                 } else {
@@ -482,6 +639,8 @@ fn dispatchCall(
     args_bytes: []const u8,
     ctx: *Ctx,
     reply_writer: *wire.BufferWriter,
+    shm_out_seq: *u64,
+    sideband_tainted: *bool,
 ) !void {
     const decls = @typeInfo(Mod).@"struct".decl_names;
     comptime var idx: u16 = 0;
@@ -490,6 +649,12 @@ fn dispatchCall(
             if (fn_id == idx) {
                 const func = @field(Mod, dname);
                 const finfo = @typeInfo(@TypeOf(func)).@"fn";
+                const has_shm_input = comptime blk: {
+                    for (finfo.param_types[1..]) |opt_pt| {
+                        if (wire.typeContainsShmInput(opt_pt.?, isHandleType)) break :blk true;
+                    }
+                    break :blk false;
+                };
 
                 var reader = wire.Reader.init(args_bytes);
                 var call_args: std.meta.ArgsTuple(@TypeOf(func)) = undefined;
@@ -497,7 +662,10 @@ fn dispatchCall(
 
                 inline for (finfo.param_types[1..], 1..) |opt_pt, p_i| {
                     const PT = opt_pt.?;
-                    call_args[p_i] = try wire.decodeValue(PT, &reader, ctx.arena, isHandleType);
+                    call_args[p_i] = wire.decodeValue(PT, &reader, ctx.arena, ctx.shm_cleanup, isHandleType) catch |err| {
+                        if (comptime has_shm_input) sideband_tainted.* = true;
+                        return err;
+                    };
                 }
 
                 if (reader.remaining() != 0) {
@@ -507,15 +675,40 @@ fn dispatchCall(
                 crash.setCurrentRequest(req_id, fn_id);
                 defer crash.clearCurrentRequest();
 
+                var sent_sideband_out = false;
                 const RT = finfo.return_type.?;
                 switch (@typeInfo(RT)) {
                     .error_union => |eu| {
                         const res = try @call(.auto, func, call_args);
-                        try wire.encodeValue(eu.payload, res, reply_writer, isHandleType);
+                        wire.encodeValue(
+                            eu.payload,
+                            res,
+                            reply_writer,
+                            req_id,
+                            shm_out_seq,
+                            ctx.shm_cleanup,
+                            &sent_sideband_out,
+                            isHandleType,
+                        ) catch |err| {
+                            if (sent_sideband_out) sideband_tainted.* = true;
+                            return err;
+                        };
                     },
                     else => {
                         const res = @call(.auto, func, call_args);
-                        try wire.encodeValue(RT, res, reply_writer, isHandleType);
+                        wire.encodeValue(
+                            RT,
+                            res,
+                            reply_writer,
+                            req_id,
+                            shm_out_seq,
+                            ctx.shm_cleanup,
+                            &sent_sideband_out,
+                            isHandleType,
+                        ) catch |err| {
+                            if (sent_sideband_out) sideband_tainted.* = true;
+                            return err;
+                        };
                     },
                 }
                 return;
@@ -526,11 +719,24 @@ fn dispatchCall(
     return error.UnknownFunction;
 }
 
-/// Main worker event loop serving framed RPC requests over the isolated stdio channel.
+/// Main worker event loop serving framed RPC requests over the isolated channel.
 pub fn serve(comptime Mod: type) !void {
     const manifest_info = comptime buildManifestJson(Mod);
     const manifest_json = manifest_info.json;
     const abi_hash = manifest_info.abi_hash;
+
+    // 1. Connect optional SCM_RIGHTS sideband BEFORE locking filesystem/scopes with Landlock
+    shm.Sideband.connectFromEnv();
+
+    // 1b. Pre-load DWARF symbol tables in Debug mode before Landlock denies /proc/self/exe
+    crash.prewarmDebugInfo();
+
+    // 2. Apply irreversible Linux Landlock kernel sandbox while STILL single-threaded so
+    //    every thread spawned afterwards inherits the exact same kernel restriction
+    const sb_status = sandbox.apply(Policy, comptime modulePolicy(Mod));
+
+    // 3. Start background stderr-capture & parent-exit watchdog thread (inherits sandbox)
+    try crash.startWatchdog();
 
     var debug_alloc: if (builtin.mode == .debug) std.heap.DebugAllocator(.{}) else void =
         if (builtin.mode == .debug) .init else {};
@@ -552,59 +758,78 @@ pub fn serve(comptime Mod: type) !void {
     var req_buf: std.ArrayList(u8) = .empty;
     defer req_buf.deinit(base_alloc);
 
+    var deferred_frames = DeferredQueue.init(base_alloc);
+    defer deferred_frames.deinit();
+
     var reply_writer = wire.BufferWriter.init(base_alloc);
     defer reply_writer.deinit();
 
-    var fd_reader = wire.BufferedFdReader.init(crash.rpc_in_fd);
+    var fd_reader = wire.BufferedReader.init(crash.rpc_in);
 
     var total_calls: u64 = 0;
     var arena_peak_bytes: u64 = 0;
+    var cb_seq: u32 = 1;
+    var shm_out_seq: u64 = 1;
 
     var hdr_buf: [wire.header_size]u8 = undefined;
     while (true) {
-        const got = fd_reader.readExact(&hdr_buf) catch |err| switch (err) {
-            error.UnexpectedEof => return,
-            else => return err,
-        };
-        if (!got) return;
-
-        const hdr = wire.FrameHeader.decode(&hdr_buf) catch {
-            _ = wire.writeFrameFd(crash.rpc_out_fd, .reply_err, 0, "invalid_frame_header");
-            return;
+        var hdr: wire.FrameHeader = undefined;
+        var payload_slice: []const u8 = &.{};
+        var owned_deferred: ?[]u8 = null;
+        defer if (owned_deferred) |b| {
+            if (b.len > 0) base_alloc.free(b);
         };
 
-        req_buf.clearRetainingCapacity();
-        if (hdr.payload_len > 0) {
-            req_buf.resize(base_alloc, hdr.payload_len) catch {
-                _ = wire.writeFrameFd(crash.rpc_out_fd, .reply_err, hdr.req_id, "out_of_memory");
+        if (deferred_frames.popFront()) |df| {
+            hdr = df.hdr;
+            owned_deferred = df.body;
+            payload_slice = df.body;
+        } else {
+            const got = fd_reader.readExact(&hdr_buf) catch |err| switch (err) {
+                error.UnexpectedEof => return,
+                else => return err,
+            };
+            if (!got) return;
+
+            hdr = wire.FrameHeader.decode(&hdr_buf) catch {
+                _ = wire.writeFrameHandle(crash.rpc_out, .reply_err, 0, "invalid_frame_header");
                 return;
             };
-            const ok = fd_reader.readExact(req_buf.items) catch return;
-            if (!ok) return;
+
+            req_buf.clearRetainingCapacity();
+            if (hdr.payload_len > 0) {
+                req_buf.resize(base_alloc, hdr.payload_len) catch {
+                    _ = wire.writeFrameHandle(crash.rpc_out, .reply_err, hdr.req_id, "out_of_memory");
+                    return;
+                };
+                const ok = fd_reader.readExact(req_buf.items) catch return;
+                if (!ok) return;
+            }
+            payload_slice = req_buf.items;
         }
 
         const ftype: wire.FrameType = wire.FrameType.fromU8(hdr.frame_type) orelse {
-            _ = wire.writeFrameFd(crash.rpc_out_fd, .reply_err, hdr.req_id, "unknown_frame_type");
+            _ = wire.writeFrameHandle(crash.rpc_out, .reply_err, hdr.req_id, "unknown_frame_type");
             continue;
         };
 
         switch (ftype) {
             .hello => {
-                var r = wire.Reader.init(req_buf.items);
+                var r = wire.Reader.init(payload_slice);
                 const host_proto = r.readInt(u16) catch {
-                    if (!wire.writeFrameFd(crash.rpc_out_fd, .reply_err, hdr.req_id, "invalid_wire_data")) return;
+                    if (!wire.writeFrameHandle(crash.rpc_out, .reply_err, hdr.req_id, "invalid_wire_data")) return;
                     continue;
                 };
                 const host_hash_len = r.readInt(u16) catch {
-                    if (!wire.writeFrameFd(crash.rpc_out_fd, .reply_err, hdr.req_id, "invalid_wire_data")) return;
+                    if (!wire.writeFrameHandle(crash.rpc_out, .reply_err, hdr.req_id, "invalid_wire_data")) return;
                     continue;
                 };
                 const host_hash = r.readBytes(host_hash_len) catch {
-                    if (!wire.writeFrameFd(crash.rpc_out_fd, .reply_err, hdr.req_id, "invalid_wire_data")) return;
+                    if (!wire.writeFrameHandle(crash.rpc_out, .reply_err, hdr.req_id, "invalid_wire_data")) return;
                     continue;
                 };
                 if (r.remaining() != 0) {
-                    if (!wire.writeFrameFd(crash.rpc_out_fd, .reply_err, hdr.req_id, "invalid_wire_data")) return;
+                    if (!wire.writeFrameHandle(crash.rpc_out, .reply_err, hdr.req_id, "invalid_wire_data")) return;
                     continue;
                 }
 
@@ -618,69 +843,81 @@ pub fn serve(comptime Mod: type) !void {
                 try reply_writer.beginFrame();
                 try reply_writer.writeInt(u8, status);
                 try reply_writer.writeInt(u16, wire.wire_proto_version);
+                try reply_writer.writeInt(u8, @intFromEnum(sb_status));
                 try reply_writer.writeInt(u16, @intCast(abi_hash.len));
                 try reply_writer.writeSlice(&abi_hash);
-                if (!reply_writer.flushFrame(crash.rpc_out_fd, .hello_ack, hdr.req_id)) return;
+                if (!reply_writer.flushFrame(crash.rpc_out, .hello_ack, hdr.req_id)) return;
             },
             .sys_describe => {
-                if (!wire.writeFrameFd(crash.rpc_out_fd, .reply_ok, hdr.req_id, manifest_json)) return;
+                if (!wire.writeFrameHandle(crash.rpc_out, .reply_ok, hdr.req_id, manifest_json)) return;
             },
             .sys_stats => {
                 try reply_writer.beginFrame();
                 try reply_writer.writeInt(u32, handles.active_count);
                 try reply_writer.writeInt(u64, total_calls);
                 try reply_writer.writeInt(u64, arena_peak_bytes);
-                try reply_writer.writeInt(u64, 0);
-                if (!reply_writer.flushFrame(crash.rpc_out_fd, .reply_ok, hdr.req_id)) return;
+                try reply_writer.writeInt(u64, @intFromEnum(sb_status));
+                if (!reply_writer.flushFrame(crash.rpc_out, .reply_ok, hdr.req_id)) return;
             },
             .drop_handle => {
-                var r = wire.Reader.init(req_buf.items);
+                var r = wire.Reader.init(payload_slice);
                 const id = r.readInt(u32) catch {
-                    if (!wire.writeFrameFd(crash.rpc_out_fd, .reply_err, hdr.req_id, "invalid_wire_data")) return;
+                    if (!wire.writeFrameHandle(crash.rpc_out, .reply_err, hdr.req_id, "invalid_wire_data")) return;
                     continue;
                 };
                 const gen = r.readInt(u32) catch {
-                    if (!wire.writeFrameFd(crash.rpc_out_fd, .reply_err, hdr.req_id, "invalid_wire_data")) return;
+                    if (!wire.writeFrameHandle(crash.rpc_out, .reply_err, hdr.req_id, "invalid_wire_data")) return;
                     continue;
                 };
                 if (r.remaining() != 0) {
-                    if (!wire.writeFrameFd(crash.rpc_out_fd, .reply_err, hdr.req_id, "invalid_wire_data")) return;
+                    if (!wire.writeFrameHandle(crash.rpc_out, .reply_err, hdr.req_id, "invalid_wire_data")) return;
                     continue;
                 }
                 if (handles.dropRaw(id, gen)) |_| {
-                    if (!wire.writeFrameFd(crash.rpc_out_fd, .reply_ok, hdr.req_id, &.{})) return;
+                    if (!wire.writeFrameHandle(crash.rpc_out, .reply_ok, hdr.req_id, &.{})) return;
                 } else |err| {
                     var ebuf: [255]u8 = undefined;
                     const ename = wire.pascalToSnakeBuf(@errorName(err), &ebuf);
-                    if (!wire.writeFrameFd(crash.rpc_out_fd, .reply_err, hdr.req_id, ename)) return;
+                    if (!wire.writeFrameHandle(crash.rpc_out, .reply_err, hdr.req_id, ename)) return;
                 }
             },
             .call => {
-                var r = wire.Reader.init(req_buf.items);
+                var r = wire.Reader.init(payload_slice);
                 const fn_id = r.readInt(u16) catch {
-                    if (!wire.writeFrameFd(crash.rpc_out_fd, .reply_err, hdr.req_id, "invalid_wire_data")) return;
+                    if (!wire.writeFrameHandle(crash.rpc_out, .reply_err, hdr.req_id, "invalid_wire_data")) return;
                     continue;
                 };
-                const args_slice = req_buf.items[r.pos..];
+                const args_slice = payload_slice[r.pos..];
+
+                var shm_cleanup: wire.ShmCleanupList = .{};
+                defer shm_cleanup.releaseAll();
 
                 var ctx: Ctx = .{
                     .arena = req_arena.allocator(),
                     .allocator = base_alloc,
                     .handles = &handles,
                     .req_id = hdr.req_id,
+                    .fd_reader = &fd_reader,
+                    .cb_seq = &cb_seq,
+                    .deferred_frames = &deferred_frames,
+                    .shm_cleanup = &shm_cleanup,
                 };
 
+                var sideband_tainted = false;
                 total_calls += 1;
                 try reply_writer.beginFrame();
-                if (dispatchCall(Mod, fn_id, hdr.req_id, args_slice, &ctx, &reply_writer)) |_| {
-                    if (!reply_writer.flushFrame(crash.rpc_out_fd, .reply_ok, hdr.req_id)) return;
+                if (dispatchCall(Mod, fn_id, hdr.req_id, args_slice, &ctx, &reply_writer, &shm_out_seq, &sideband_tainted)) |_| {
+                    if (!reply_writer.flushFrame(crash.rpc_out, .reply_ok, hdr.req_id)) return;
                 } else |err| {
                     var ebuf: [255]u8 = undefined;
                     const ename = wire.pascalToSnakeBuf(@errorName(err), &ebuf);
-                    if (!wire.writeFrameFd(crash.rpc_out_fd, .reply_err, hdr.req_id, ename)) return;
+                    if (!wire.writeFrameHandle(crash.rpc_out, .reply_err, hdr.req_id, ename)) return;
+                    // Exit cleanly if sideband queue could be desynchronized so Session respawns fresh
+                    if (sideband_tainted or err == error.FdRecvFailed or err == error.FdSendFailed) {
+                        return;
+                    }
                 }
 
-                // Track peak arena and reclaim oversized transient buffers to prevent RSS bloat
                 const cap = req_arena.queryCapacity();
                 if (cap > arena_peak_bytes) arena_peak_bytes = cap;
                 _ = req_arena.reset(.{ .retain_with_limit = 64 * 1024 });
@@ -689,8 +926,11 @@ pub fn serve(comptime Mod: type) !void {
                 }
                 reply_writer.shrinkIfOversized(256 * 1024);
             },
+            .cancel, .callback_reply => {
+                // Late cancel or stale callback_reply frames after completion are safely ignored
+            },
             else => {
-                if (!wire.writeFrameFd(crash.rpc_out_fd, .reply_err, hdr.req_id, "unsupported_frame_type")) return;
+                if (!wire.writeFrameHandle(crash.rpc_out, .reply_err, hdr.req_id, "unsupported_frame_type")) return;
             },
         }
     }

@@ -26,9 +26,10 @@ pub fn main() !void {
     std.mem.doNotOptimizeAway(&main_stack_anchor);
     std.mem.doNotOptimizeAway(&zigris_manifest_blob);
 
-    // Line 1: Isolate stdin/stdout/stderr, arm orphan watchdog and crash forensics
-    try zigris.crash.init(@intFromPtr(&main_stack_anchor));
+    // 1. Isolate stdin/stdout/stderr and install altstack + fault handlers while single-threaded
+    try zigris.crash.initStdioAndSignals(@intFromPtr(&main_stack_anchor));
 
-    // Serve framed RPC calls for `user_mod`
+    // 2. Connect sideband, lock irreversible Landlock sandbox (while still single-threaded!),
+    //    spawn stderr/orphan watchdog thread (inheriting sandbox), and serve RPC loop.
     try zigris.serve(user_mod);
 }

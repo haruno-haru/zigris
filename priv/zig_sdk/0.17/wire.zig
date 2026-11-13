@@ -1,11 +1,18 @@
 const std = @import("std");
 const builtin = @import("builtin");
+const os = @import("os.zig");
+const shm = @import("shm.zig");
 
 pub const wire_proto_version: u16 = 1;
 pub const header_size: usize = 12;
 pub const max_frame_bytes: u32 = 64 * 1024 * 1024;
 pub const max_slice_elements: u32 = 16 * 1024 * 1024;
 pub const max_nesting_depth: usize = 32;
+
+pub const Direction = enum {
+    input,
+    output,
+};
 
 pub const FrameType = enum(u8) {
     hello = 0x01,
@@ -16,12 +23,10 @@ pub const FrameType = enum(u8) {
     drop_handle = 0x13,
     sys_describe = 0x20,
     sys_stats = 0x21,
-    // Reserved for bidirectional RPC events, callbacks, and cancellation
     event = 0x30,
     callback_call = 0x31,
     callback_reply = 0x32,
     cancel = 0x33,
-    // Forensic black-box crash frame emitted from panic/signal handlers
     crash = 0x7F,
 
     pub fn fromU8(v: u8) ?FrameType {
@@ -74,19 +79,18 @@ pub const FrameHeader = struct {
     }
 };
 
-/// Buffered POSIX fd reader so frame header + small/medium payload arrive in 1 read() syscall.
-pub const BufferedFdReader = struct {
-    fd: std.posix.fd_t,
+/// Cross-platform 64 KiB buffered handle reader (header + payload in 1 syscall).
+pub const BufferedReader = struct {
+    handle: os.IoHandle,
     buf: [65536]u8 = undefined,
     start: usize = 0,
     end: usize = 0,
 
-    pub fn init(fd: std.posix.fd_t) BufferedFdReader {
-        return .{ .fd = fd };
+    pub fn init(handle: os.IoHandle) BufferedReader {
+        return .{ .handle = handle };
     }
 
-    /// Reads exact `dest.len` bytes. Returns `false` on clean EOF before the first byte.
-    pub fn readExact(self: *BufferedFdReader, dest: []u8) !bool {
+    pub fn readExact(self: *BufferedReader, dest: []u8) !bool {
         var offset: usize = 0;
 
         while (offset < dest.len) {
@@ -99,30 +103,27 @@ pub const BufferedFdReader = struct {
                 continue;
             }
 
-            // Buffer empty: if remaining read is large, read directly into dest to avoid double copy
             const need = dest.len - offset;
             if (need >= self.buf.len / 2) {
-                const rc = std.c.read(self.fd, dest.ptr + offset, need);
+                const rc = os.readSome(self.handle, dest[offset .. offset + need]);
                 if (rc > 0) {
                     offset += @intCast(rc);
                 } else if (rc == 0) {
                     if (offset == 0) return false;
                     return error.UnexpectedEof;
                 } else {
-                    if (std.posix.errno(rc) == .INTR) continue;
                     return error.ReadFailed;
                 }
             } else {
                 self.start = 0;
                 self.end = 0;
-                const rc = std.c.read(self.fd, &self.buf, self.buf.len);
+                const rc = os.readSome(self.handle, &self.buf);
                 if (rc > 0) {
                     self.end = @intCast(rc);
                 } else if (rc == 0) {
                     if (offset == 0) return false;
                     return error.UnexpectedEof;
                 } else {
-                    if (std.posix.errno(rc) == .INTR) continue;
                     return error.ReadFailed;
                 }
             }
@@ -172,8 +173,7 @@ pub const Reader = struct {
     }
 };
 
-/// Single-syscall framed writer: reserves the 12-byte header at offset 0 so the
-/// entire frame (header + payload) is written in ONE `write()` syscall.
+/// Single-syscall framed writer reserving the 12-byte header at offset 0.
 pub const BufferWriter = struct {
     allocator: std.mem.Allocator,
     buf: std.ArrayList(u8),
@@ -205,8 +205,8 @@ pub const BufferWriter = struct {
     }
 
     pub fn writeSlice(self: *BufferWriter, bytes: []const u8) !void {
-        const next_payload = self.payloadLen() + bytes.len;
-        if (next_payload > max_frame_bytes) return error.FrameTooLarge;
+        const cur = self.payloadLen();
+        if (bytes.len > max_frame_bytes - cur) return error.FrameTooLarge;
         try self.buf.appendSlice(self.allocator, bytes);
     }
 
@@ -226,8 +226,7 @@ pub const BufferWriter = struct {
         try self.writeInt(IntT, bits);
     }
 
-    /// Stamps the 12-byte header in place and emits the complete frame in ONE `write()`.
-    pub fn flushFrame(self: *BufferWriter, fd: std.posix.fd_t, frame_type: FrameType, req_id: u32) bool {
+    pub fn flushFrame(self: *BufferWriter, handle: os.IoHandle, frame_type: FrameType, req_id: u32) bool {
         const plen = self.payloadLen();
         if (plen > max_frame_bytes) return false;
         const hdr = (FrameHeader{
@@ -237,7 +236,83 @@ pub const BufferWriter = struct {
             .payload_len = @intCast(plen),
         }).encode();
         @memcpy(self.buf.items[0..header_size], &hdr);
-        return writeAllFd(fd, self.buf.items);
+        return os.writeAll(handle, self.buf.items);
+    }
+};
+
+pub fn isShmSlice(comptime T: type) bool {
+    return T == shm.ShmSlice;
+}
+
+pub fn isShmOut(comptime T: type) bool {
+    return T == shm.ShmOut;
+}
+
+pub fn isDmaBufFd(comptime T: type) bool {
+    return T == shm.DmaBufFd;
+}
+
+/// Request-scoped tracker for mapped ShmSlice inputs, incoming DMA-BUF fds, and
+/// allocated ShmOut memfds so every mapping and FD is deterministically released
+/// even if a user function returns an error before serializing its response.
+pub const ShmCleanupList = struct {
+    slices: [16]shm.ShmSlice = undefined,
+    slice_count: usize = 0,
+    fds: [16]i32 = undefined,
+    fd_count: usize = 0,
+    outs: [16]shm.ShmOut = undefined,
+    out_count: usize = 0,
+
+    pub fn trackSlice(self: *ShmCleanupList, s: shm.ShmSlice) !void {
+        if (self.slice_count >= self.slices.len) return error.TooManyShmBuffers;
+        self.slices[self.slice_count] = s;
+        self.slice_count += 1;
+    }
+
+    pub fn trackFd(self: *ShmCleanupList, fd: i32) !void {
+        if (self.fd_count >= self.fds.len) return error.TooManyShmBuffers;
+        self.fds[self.fd_count] = fd;
+        self.fd_count += 1;
+    }
+
+    pub fn trackOut(self: *ShmCleanupList, out: shm.ShmOut) !void {
+        if (out.fd < 0) return;
+        if (self.out_count >= self.outs.len) return error.TooManyShmBuffers;
+        self.outs[self.out_count] = out;
+        self.out_count += 1;
+    }
+
+    pub fn consumeOut(self: *ShmCleanupList, fd: i32) void {
+        if (fd < 0) return;
+        var i: usize = 0;
+        while (i < self.out_count) : (i += 1) {
+            if (self.outs[i].fd == fd) {
+                self.outs[i].fd = -1;
+                self.outs[i].bytes = &.{};
+                self.outs[i].len = 0;
+                return;
+            }
+        }
+    }
+
+    pub fn releaseAll(self: *ShmCleanupList) void {
+        var i: usize = 0;
+        while (i < self.slice_count) : (i += 1) {
+            shm.Sideband.releaseReadOnly(&self.slices[i]);
+        }
+        self.slice_count = 0;
+
+        var j: usize = 0;
+        while (j < self.fd_count) : (j += 1) {
+            shm.Sideband.closeFd(self.fds[j]);
+        }
+        self.fd_count = 0;
+
+        var k: usize = 0;
+        while (k < self.out_count) : (k += 1) {
+            shm.Sideband.releaseOutput(&self.outs[k]);
+        }
+        self.out_count = 0;
     }
 };
 
@@ -248,20 +323,39 @@ fn typeInList(comptime T: type, comptime list: []const type) bool {
     return false;
 }
 
-/// Returns the minimum wire byte size for a valid Zigris wire type.
-/// All non-void slice element types are guaranteed to return >= 1 to prevent
-/// zero-byte-per-element OOM amplification DoS.
+pub fn typeContainsShmInput(comptime T: type, comptime isHandleFn: fn (type) bool) bool {
+    comptime {
+        if (isHandleFn(T)) return false;
+        if (isShmSlice(T) or isDmaBufFd(T)) return true;
+        if (isShmOut(T)) return false;
+        return switch (@typeInfo(T)) {
+            .pointer => |ptr| typeContainsShmInput(ptr.child, isHandleFn),
+            .optional => |opt| typeContainsShmInput(opt.child, isHandleFn),
+            .@"struct" => |st| blk: {
+                for (st.field_types) |FT| {
+                    if (typeContainsShmInput(FT, isHandleFn)) break :blk true;
+                }
+                break :blk false;
+            },
+            else => false,
+        };
+    }
+}
+
 pub fn minWireBytes(comptime T: type, comptime isHandleFn: fn (type) bool) usize {
     comptime {
         if (isHandleFn(T)) return 8;
+        if (isShmSlice(T)) return 16; // tag: u64 + len: u64
+        if (isShmOut(T)) return 5; // mode: u8 + len: u32 (or tag+len)
+        if (isDmaBufFd(T)) return 8; // tag: u64
         return switch (@typeInfo(T)) {
             .void => 0,
             .bool => 1,
             .int => |info| info.bits / 8,
             .float => |info| info.bits / 8,
-            .pointer => 4, // 4-byte length prefix
-            .optional => 1, // 1-byte presence tag
-            .@"enum" => 4, // 4-byte tag index
+            .pointer => 4,
+            .optional => 1,
+            .@"enum" => 4,
             .@"struct" => |st| blk: {
                 var sum: usize = 0;
                 for (st.field_types) |FT| {
@@ -282,16 +376,22 @@ fn isBulkLittleEndianNumeric(comptime T: type) bool {
     };
 }
 
-/// Validates that a Zig type is strictly cross-platform, acyclic, non-zero-sized
-/// where required, and supported by the Zigris wire ABI.
-pub fn validateWireType(comptime T: type, comptime isHandleFn: fn (type) bool, comptime allow_void: bool) void {
-    validateWireTypeInner(T, isHandleFn, allow_void, &.{}, 0);
+pub fn validateWireType(
+    comptime T: type,
+    comptime isHandleFn: fn (type) bool,
+    comptime dir: Direction,
+    comptime allow_void: bool,
+    comptime allow_shm: bool,
+) void {
+    validateWireTypeInner(T, isHandleFn, dir, allow_void, allow_shm, &.{}, 0);
 }
 
 fn validateWireTypeInner(
     comptime T: type,
     comptime isHandleFn: fn (type) bool,
+    comptime dir: Direction,
     comptime allow_void: bool,
+    comptime allow_shm: bool,
     comptime visited: []const type,
     comptime depth: usize,
 ) void {
@@ -310,6 +410,27 @@ fn validateWireTypeInner(
     }
 
     if (isHandleFn(T)) return;
+
+    if (isShmSlice(T)) {
+        if (!allow_shm or dir != .input) {
+            @compileError("Zigris `ShmSlice` is only valid as an RPC input parameter (use `ShmOut` for zero-copy returns).");
+        }
+        return;
+    }
+
+    if (isShmOut(T)) {
+        if (!allow_shm or dir != .output) {
+            @compileError("Zigris `ShmOut` is only valid as an RPC return type (use `ShmSlice` for zero-copy inputs).");
+        }
+        return;
+    }
+
+    if (isDmaBufFd(T)) {
+        if (!allow_shm or dir != .input) {
+            @compileError("Zigris `DmaBufFd` is only valid as an RPC input parameter.");
+        }
+        return;
+    }
 
     switch (@typeInfo(T)) {
         .void => {
@@ -333,7 +454,7 @@ fn validateWireTypeInner(
                 @compileError("Zigris wire ABI forbids raw pointers ('" ++ @typeName(T) ++ "'). Use slices or Zigris Handle(T).");
             }
             if (ptr.sentinel() != null) {
-                @compileError("Zigris wire ABI does not allow sentinel-terminated slices ('" ++ @typeName(T) ++ "'). Use []const u8 or []T.");
+                @compileError("Zigris wire ABI does not allow sentinel-terminated slices ('" ++ @typeName(T) ++ "').");
             }
             if (ptr.attrs.@"volatile" or ptr.attrs.@"allowzero") {
                 @compileError("Zigris wire ABI forbids volatile/allowzero slices ('" ++ @typeName(T) ++ "').");
@@ -343,12 +464,12 @@ fn validateWireTypeInner(
                     @compileError("Zigris wire ABI forbids non-natural slice alignment in '" ++ @typeName(T) ++ "'.");
                 }
             }
-            validateWireTypeInner(ptr.child, isHandleFn, false, visited, depth + 1);
+            validateWireTypeInner(ptr.child, isHandleFn, dir, false, allow_shm, visited, depth + 1);
             if (minWireBytes(ptr.child, isHandleFn) == 0) {
                 @compileError("Zigris wire ABI forbids zero-sized slice elements in '" ++ @typeName(T) ++ "'.");
             }
         },
-        .optional => |opt| validateWireTypeInner(opt.child, isHandleFn, false, visited, depth + 1),
+        .optional => |opt| validateWireTypeInner(opt.child, isHandleFn, dir, false, allow_shm, visited, depth + 1),
         .@"struct" => |st| {
             if (st.is_tuple) {
                 @compileError("Zigris wire ABI forbids tuple structs ('" ++ @typeName(T) ++ "'). Use named structs.");
@@ -364,7 +485,7 @@ fn validateWireTypeInner(
                 if (attrs.@"comptime") {
                     @compileError("Zigris wire structs cannot contain comptime fields in '" ++ @typeName(T) ++ "'");
                 }
-                validateWireTypeInner(FT, isHandleFn, false, next_visited, depth + 1);
+                validateWireTypeInner(FT, isHandleFn, dir, false, allow_shm, next_visited, depth + 1);
             }
         },
         .@"enum" => |en| {
@@ -385,12 +506,49 @@ pub fn decodeValue(
     comptime T: type,
     reader: *Reader,
     arena: std.mem.Allocator,
+    shm_cleanup: ?*ShmCleanupList,
     comptime isHandleFn: fn (type) bool,
 ) !T {
     if (comptime isHandleFn(T)) {
         const id = try reader.readInt(u32);
         const gen = try reader.readInt(u32);
         return .{ .id = id, .generation = gen };
+    }
+    if (comptime isShmSlice(T)) {
+        const expected_tag = try reader.readInt(u64);
+        const byte_len = try reader.readInt(u64);
+        if (byte_len > shm.max_shm_bytes) return error.FrameTooLarge;
+        const got = try shm.Sideband.recvFd();
+        if (got.tag != expected_tag) {
+            shm.Sideband.closeFd(got.fd);
+            return error.FdRecvFailed;
+        }
+        var mapped = shm.Sideband.mapReadOnly(got.fd, @intCast(byte_len)) catch |err| {
+            shm.Sideband.closeFd(got.fd);
+            return err;
+        };
+        if (shm_cleanup) |cl| {
+            cl.trackSlice(mapped) catch |err| {
+                shm.Sideband.releaseReadOnly(&mapped);
+                return err;
+            };
+        }
+        return mapped;
+    }
+    if (comptime isDmaBufFd(T)) {
+        const expected_tag = try reader.readInt(u64);
+        const got = try shm.Sideband.recvFd();
+        if (got.tag != expected_tag) {
+            shm.Sideband.closeFd(got.fd);
+            return error.FdRecvFailed;
+        }
+        if (shm_cleanup) |cl| {
+            cl.trackFd(got.fd) catch |err| {
+                shm.Sideband.closeFd(got.fd);
+                return err;
+            };
+        }
+        return .{ .fd = got.fd };
     }
 
     return switch (@typeInfo(T)) {
@@ -403,7 +561,6 @@ pub fn decodeValue(
             if (ptr.child == u8) {
                 const raw = try reader.readBytes(count);
                 if (ptr.attrs.@"const") {
-                    // Zero-copy slice directly into the incoming request frame buffer
                     break :blk raw;
                 } else {
                     const copy = try arena.alloc(u8, raw.len);
@@ -423,7 +580,7 @@ pub fn decodeValue(
                     @memcpy(std.mem.sliceAsBytes(slice), raw);
                 } else {
                     for (slice) |*elem| {
-                        elem.* = try decodeValue(ptr.child, reader, arena, isHandleFn);
+                        elem.* = try decodeValue(ptr.child, reader, arena, shm_cleanup, isHandleFn);
                     }
                 }
                 break :blk slice;
@@ -433,14 +590,14 @@ pub fn decodeValue(
             const tag = try reader.readInt(u8);
             break :blk switch (tag) {
                 0 => null,
-                1 => try decodeValue(opt.child, reader, arena, isHandleFn),
+                1 => try decodeValue(opt.child, reader, arena, shm_cleanup, isHandleFn),
                 else => return error.InvalidWireData,
             };
         },
         .@"struct" => |st| blk: {
             var out: T = undefined;
             inline for (st.field_names, st.field_types) |fname, FT| {
-                @field(out, fname) = try decodeValue(FT, reader, arena, isHandleFn);
+                @field(out, fname) = try decodeValue(FT, reader, arena, shm_cleanup, isHandleFn);
             }
             break :blk out;
         },
@@ -459,11 +616,36 @@ pub fn encodeValue(
     comptime T: type,
     val: T,
     writer: *BufferWriter,
+    req_id: u32,
+    shm_out_seq: *u64,
+    shm_cleanup: ?*ShmCleanupList,
+    sent_sideband: *bool,
     comptime isHandleFn: fn (type) bool,
 ) !void {
     if (comptime isHandleFn(T)) {
         try writer.writeInt(u32, val.id);
         try writer.writeInt(u32, val.generation);
+        return;
+    }
+    if (comptime isShmOut(T)) {
+        var mutable = val;
+        if (shm_cleanup) |cl| cl.consumeOut(mutable.fd);
+        shm_out_seq.* +%= 1;
+        if (shm_out_seq.* == 0) shm_out_seq.* = 1;
+        const tag: u64 = (@as(u64, req_id) << 32) | @as(u64, @truncate(shm_out_seq.*));
+        if (try shm.Sideband.sealAndSendOutput(&mutable, tag)) {
+            sent_sideband.* = true;
+            // Mode 1: sealed zero-copy fd sent over sideband SCM_RIGHTS
+            try writer.writeInt(u8, 1);
+            try writer.writeInt(u64, tag);
+            try writer.writeInt(u64, @intCast(mutable.len));
+        } else {
+            // Mode 0: inline fallback bytes (macOS / Windows / stdio-only)
+            try writer.writeInt(u8, 0);
+            if (mutable.bytes.len > std.math.maxInt(u32)) return error.FrameTooLarge;
+            try writer.writeInt(u32, @intCast(mutable.bytes.len));
+            try writer.writeSlice(mutable.bytes);
+        }
         return;
     }
 
@@ -481,21 +663,21 @@ pub fn encodeValue(
                 try writer.writeSlice(std.mem.sliceAsBytes(val));
             } else {
                 for (val) |elem| {
-                    try encodeValue(ptr.child, elem, writer, isHandleFn);
+                    try encodeValue(ptr.child, elem, writer, req_id, shm_out_seq, shm_cleanup, sent_sideband, isHandleFn);
                 }
             }
         },
         .optional => |opt| {
             if (val) |inner| {
                 try writer.writeInt(u8, 1);
-                try encodeValue(opt.child, inner, writer, isHandleFn);
+                try encodeValue(opt.child, inner, writer, req_id, shm_out_seq, shm_cleanup, sent_sideband, isHandleFn);
             } else {
                 try writer.writeInt(u8, 0);
             }
         },
         .@"struct" => |st| {
             inline for (st.field_names, st.field_types) |fname, FT| {
-                try encodeValue(FT, @field(val, fname), writer, isHandleFn);
+                try encodeValue(FT, @field(val, fname), writer, req_id, shm_out_seq, shm_cleanup, sent_sideband, isHandleFn);
             }
         },
         .@"enum" => |en| {
@@ -555,8 +737,6 @@ pub fn pascalToSnakeBuf(name: []const u8, buf: []u8) []const u8 {
     return buf[0..pos];
 }
 
-/// Strips module path prefix before any generic parameter list while preserving
-/// distinct names for nested/generic types.
 pub fn shortTypeName(comptime T: type) []const u8 {
     comptime {
         const full = @typeName(T);
@@ -600,6 +780,9 @@ pub fn comptimeTypeJson(comptime T: type, comptime isHandleFn: fn (type) bool, c
         if (isHandleFn(T)) {
             return "{\"handle\":" ++ jsonEscapeComptime(shortTypeName(handleInnerFn(T))) ++ "}";
         }
+        if (isShmSlice(T)) return "\"shm_slice\"";
+        if (isShmOut(T)) return "\"shm_out\"";
+        if (isDmaBufFd(T)) return "\"dmabuf_fd\"";
         return switch (@typeInfo(T)) {
             .void => "\"void\"",
             .bool => "\"bool\"",
@@ -635,58 +818,13 @@ pub fn comptimeTypeJson(comptime T: type, comptime isHandleFn: fn (type) bool, c
     }
 }
 
-pub fn writeAllFd(fd: std.posix.fd_t, data: []const u8) bool {
-    var written: usize = 0;
-    while (written < data.len) {
-        const rc = std.c.write(fd, data.ptr + written, data.len - written);
-        if (rc > 0) {
-            written += @intCast(rc);
-        } else if (rc == 0) {
-            return false;
-        } else {
-            const e = std.posix.errno(rc);
-            if (e == .INTR) continue;
-            return false;
-        }
-    }
-    return true;
-}
-
-/// Single-syscall scatter-gather write for static frames (header + payload).
-pub fn writeFrameFd(fd: std.posix.fd_t, frame_type: FrameType, req_id: u32, payload: []const u8) bool {
+pub fn writeFrameHandle(handle: os.IoHandle, frame_type: FrameType, req_id: u32, payload: []const u8) bool {
     if (payload.len > max_frame_bytes) return false;
-    var hdr = (FrameHeader{
+    const hdr = (FrameHeader{
         .frame_type = @intFromEnum(frame_type),
         .flags = 0,
         .req_id = req_id,
         .payload_len = @intCast(payload.len),
     }).encode();
-    if (payload.len == 0) return writeAllFd(fd, &hdr);
-
-    // Try a single writev first; handle any partial writes cleanly
-    var iovs = [2]std.posix.iovec_const{
-        .{ .base = &hdr, .len = hdr.len },
-        .{ .base = payload.ptr, .len = payload.len },
-    };
-    const total = hdr.len + payload.len;
-    var written: usize = 0;
-    while (written < total) {
-        const rc = if (written < hdr.len) blk: {
-            iovs[0].base = @as([*]const u8, &hdr) + written;
-            iovs[0].len = hdr.len - written;
-            break :blk std.c.writev(fd, &iovs, 2);
-        } else blk: {
-            const poff = written - hdr.len;
-            break :blk std.c.write(fd, payload.ptr + poff, payload.len - poff);
-        };
-        if (rc > 0) {
-            written += @intCast(rc);
-        } else if (rc == 0) {
-            return false;
-        } else {
-            if (std.posix.errno(rc) == .INTR) continue;
-            return false;
-        }
-    }
-    return true;
+    return os.writeScatter(handle, &hdr, payload);
 }

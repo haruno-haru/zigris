@@ -2,15 +2,13 @@ defmodule Zigris.Wire do
   @moduledoc """
   Zigris wire protocol v1 framing and schema-driven little-endian binary codec.
 
-  Performance and safety properties:
-  - Zero-copy TX framing (returns iodata directly to `Port.command/2` / `writev`).
-  - Pre-compiled type schemas eliminate runtime `String.to_atom/1` (preventing
-    BEAM atom-table exhaustion) and provide O(1) enum & struct field lookup.
-  - Pre-allocation `min_wire_bytes` bounds check prevents 4-byte list OOM amplification DoS.
-  - Safe IEEE-754 `NaN` / `Infinity` / `-Infinity` handling without crashing BEAM decoders.
+  Supports fixed-width scalars, structs, enums, optionals, slices (with specialized
+  numeric fast paths), opaque handles, two-phase deferred zero-copy shared-memory
+  buffers (`Zigris.ShmBuf`), Linux `DMA-BUF` descriptors (`Zigris.DmaBuf`),
+  streaming events, and synchronous reverse callbacks.
   """
 
-  alias Zigris.Handle
+  alias Zigris.{DmaBuf, Handle, ShmBuf, ShmNif}
 
   @magic "ZR"
   @header_size 12
@@ -26,6 +24,10 @@ defmodule Zigris.Wire do
   @frame_drop_handle 0x13
   @frame_sys_describe 0x20
   @frame_sys_stats 0x21
+  @frame_event 0x30
+  @frame_callback_call 0x31
+  @frame_callback_reply 0x32
+  @frame_cancel 0x33
   @frame_crash 0x7F
 
   def frame_hello, do: @frame_hello
@@ -36,12 +38,13 @@ defmodule Zigris.Wire do
   def frame_drop_handle, do: @frame_drop_handle
   def frame_sys_describe, do: @frame_sys_describe
   def frame_sys_stats, do: @frame_sys_stats
+  def frame_event, do: @frame_event
+  def frame_callback_call, do: @frame_callback_call
+  def frame_callback_reply, do: @frame_callback_reply
+  def frame_cancel, do: @frame_cancel
   def frame_crash, do: @frame_crash
   def max_frame_bytes, do: @max_frame_bytes
 
-  @doc """
-  Encodes a wire v1 frame as iodata (zero payload copies; `Port.command/2` writes via `writev`).
-  """
   @spec encode_frame(non_neg_integer(), non_neg_integer(), iodata(), non_neg_integer()) ::
           {:ok, iodata()} | {:error, :frame_too_large}
   def encode_frame(frame_type, req_id, payload, flags \\ 0) do
@@ -55,9 +58,25 @@ defmodule Zigris.Wire do
   end
 
   @doc """
-  Decodes at most one complete frame from a binary buffer.
-  Returns `{:ok, frame, rest}`, `:more`, or `{:error, reason}`.
+  Peeks a 12-byte frame header and validates magic + payload length without copying payload bytes.
   """
+  @spec peek_frame_size(binary()) :: {:ok, pos_integer()} | :more | {:error, term()}
+  def peek_frame_size(
+        <<@magic, _ftype::8, _flags::8, _req_id::32-little, len::32-little, _::binary>>
+      ) do
+    if len > @max_frame_bytes do
+      {:error, {:frame_too_large, len}}
+    else
+      {:ok, @header_size + len}
+    end
+  end
+
+  def peek_frame_size(buf) when byte_size(buf) < @header_size, do: :more
+
+  def peek_frame_size(<<m0, m1, _::binary>>) when <<m0, m1>> != @magic do
+    {:error, {:invalid_frame_magic, <<m0, m1>>}}
+  end
+
   @spec decode_one_frame(binary()) ::
           {:ok, {non_neg_integer(), non_neg_integer(), non_neg_integer(), binary()}, binary()}
           | :more
@@ -71,7 +90,7 @@ defmodule Zigris.Wire do
 
       byte_size(rest) >= len ->
         <<payload::binary-size(^len), tail::binary>> = rest
-        # Copy tiny remainder so we never retain a giant refc binary in memory
+
         tail_clean =
           if byte_size(tail) > 0 and byte_size(tail) < 1024 and len > 4096,
             do: :binary.copy(tail),
@@ -90,9 +109,6 @@ defmodule Zigris.Wire do
     {:error, {:invalid_frame_magic, <<m0, m1>>}}
   end
 
-  @doc """
-  Decodes as many complete frames as possible from an accumulated buffer.
-  """
   @spec decode_frames(binary(), list()) ::
           {:ok, [{non_neg_integer(), non_neg_integer(), non_neg_integer(), binary()}], binary()}
           | {:error, term()}
@@ -104,11 +120,6 @@ defmodule Zigris.Wire do
     end
   end
 
-  @doc """
-  Compiles a manifest function specification once at init time, pre-interning
-  struct field atoms, O(1) enum variant tuples, minimum wire sizes, and handle
-  presence flags so hot-path calls never call `String.to_atom/1` or walk JSON maps.
-  """
   @spec compile_fn_spec(map()) :: map()
   def compile_fn_spec(%{"id" => id, "name" => name, "args" => args, "return" => ret} = f) do
     compiled_args = Enum.map(args, fn %{"type" => t} -> compile_type(t) end)
@@ -120,6 +131,9 @@ defmodule Zigris.Wire do
       |> Enum.filter(&(is_binary(&1) and byte_size(&1) <= 255))
       |> MapSet.new(&String.to_atom/1)
 
+    uses_shm? =
+      Enum.any?(compiled_args, &type_uses_shm?/1) or type_uses_shm?(compiled_ret)
+
     %{
       id: id,
       name: name,
@@ -127,13 +141,11 @@ defmodule Zigris.Wire do
       arg_types: compiled_args,
       return_type: compiled_ret,
       return_has_handles?: type_has_handles?(compiled_ret),
+      uses_shm?: uses_shm?,
       declared_errors: declared_errors
     }
   end
 
-  @doc """
-  Compiles a manifest JSON type descriptor into an optimized internal codec term.
-  """
   @spec compile_type(term()) :: term()
   def compile_type("void"), do: :void
   def compile_type("bool"), do: :bool
@@ -148,6 +160,9 @@ defmodule Zigris.Wire do
   def compile_type("f32"), do: :f32
   def compile_type("f64"), do: :f64
   def compile_type("bytes"), do: :bytes
+  def compile_type("shm_slice"), do: :shm_slice
+  def compile_type("shm_out"), do: :shm_out
+  def compile_type("dmabuf_fd"), do: :dmabuf_fd
   def compile_type(%{"handle" => name}) when is_binary(name), do: {:handle, name}
   def compile_type(%{"optional" => inner}), do: {:optional, compile_type(inner)}
 
@@ -178,9 +193,6 @@ defmodule Zigris.Wire do
     {:struct, compiled_fields}
   end
 
-  @doc """
-  Returns minimum wire bytes required for a compiled type (>= 1 for all valid list elements).
-  """
   @spec min_wire_bytes(term()) :: non_neg_integer()
   def min_wire_bytes(:void), do: 0
   def min_wire_bytes(:bool), do: 1
@@ -195,6 +207,9 @@ defmodule Zigris.Wire do
   def min_wire_bytes(:i64), do: 8
   def min_wire_bytes(:f64), do: 8
   def min_wire_bytes(:bytes), do: 4
+  def min_wire_bytes(:shm_slice), do: 16
+  def min_wire_bytes(:shm_out), do: 5
+  def min_wire_bytes(:dmabuf_fd), do: 8
   def min_wire_bytes({:handle, _}), do: 8
   def min_wire_bytes({:optional, _}), do: 1
   def min_wire_bytes({:list, _, _}), do: 4
@@ -214,168 +229,360 @@ defmodule Zigris.Wire do
 
   defp type_has_handles?(_), do: false
 
-  @doc """
-  Encodes a list of arguments using pre-compiled arg types.
-  """
-  @spec encode_args([term()], [term()], map()) :: {:ok, iodata()} | {:error, term()}
-  def encode_args(compiled_types, values, ctx) when length(compiled_types) == length(values) do
-    do_encode_args(compiled_types, values, ctx, [])
+  defp type_uses_shm?(t) when t in [:shm_slice, :shm_out, :dmabuf_fd], do: true
+  defp type_uses_shm?({:optional, inner}), do: type_uses_shm?(inner)
+  defp type_uses_shm?({:list, inner, _}), do: type_uses_shm?(inner)
+
+  defp type_uses_shm?({:struct, fields}) do
+    Enum.any?(fields, fn {_a, _s, ft} -> type_uses_shm?(ft) end)
   end
 
-  def encode_args(compiled_types, values, _ctx) do
-    {:error, {:arity_mismatch, expected: length(compiled_types), got: length(values)}}
-  end
+  defp type_uses_shm?(_), do: false
 
-  defp do_encode_args([], [], _ctx, acc), do: {:ok, Enum.reverse(acc)}
+  # -- Two-phase pure argument encoding (never transmits SCM_RIGHTS FDs until entire frame validates) --
 
-  defp do_encode_args([t | ts], [v | vs], ctx, acc) do
-    case encode_value(t, v, ctx) do
-      {:ok, enc} -> do_encode_args(ts, vs, ctx, [enc | acc])
-      {:error, _} = err -> err
+  @type pending_fd :: {pos_integer(), reference(), ShmBuf.t() | nil}
+
+  @spec encode_args_deferred([term()], [term()], map()) ::
+          {:ok, iodata(), [pending_fd()]} | {:error, term()}
+  def encode_args_deferred(compiled_types, values, ctx)
+      when length(compiled_types) == length(values) do
+    case do_encode_args(compiled_types, values, ctx, [], []) do
+      {:ok, enc, fds_rev} ->
+        {:ok, enc, Enum.reverse(fds_rev)}
+
+      {:error, reason, fds_rev} ->
+        release_pending_fds(fds_rev)
+        {:error, reason}
     end
   end
 
+  def encode_args_deferred(compiled_types, values, _ctx) do
+    {:error, {:arity_mismatch, expected: length(compiled_types), got: length(values)}}
+  end
+
   @doc """
-  Encodes a single value using a compiled type descriptor.
+  Releases any temporary `ShmBuf` instances allocated during deferred encoding.
   """
+  @spec release_pending_fds([pending_fd()]) :: :ok
+  def release_pending_fds(pending_fds) when is_list(pending_fds) do
+    Enum.each(pending_fds, fn
+      {_tag, _res, %ShmBuf{} = tmp} -> ShmBuf.close(tmp)
+      _ -> :ok
+    end)
+  end
+
+  @doc """
+  Sends all validated pending sideband FDs in exact wire order.
+  Returns `:ok`, `{:error, reason, false}` if no FD was transmitted yet, or
+  `{:error, reason, true}` if at least one FD was already queued on the sideband
+  (meaning the sideband is now tainted and the session should respawn cleanly).
+  """
+  @spec commit_pending_fds(reference() | nil, [pending_fd()]) ::
+          :ok | {:error, term(), boolean()}
+  def commit_pending_fds(_sb, []), do: :ok
+
+  def commit_pending_fds(nil, [_ | _]), do: {:error, :shm_sideband_unavailable, false}
+
+  def commit_pending_fds(sb, pending_fds) do
+    do_commit_fds(sb, pending_fds, false)
+  end
+
+  defp do_commit_fds(_sb, [], _sent_any?), do: :ok
+
+  defp do_commit_fds(sb, [{tag, res, _tmp} | rest], sent_any?) do
+    case ShmNif.sideband_send_fd(sb, res, tag) do
+      :ok -> do_commit_fds(sb, rest, true)
+      {:error, reason} -> {:error, {:shm_send_failed, reason}, sent_any?}
+    end
+  end
+
+  @spec encode_args([term()], [term()], map()) :: {:ok, iodata()} | {:error, term()}
+  def encode_args(compiled_types, values, ctx) do
+    case encode_args_deferred(compiled_types, values, ctx) do
+      {:ok, enc, []} ->
+        {:ok, enc}
+
+      {:ok, enc, fds} ->
+        try do
+          case commit_pending_fds(Map.get(ctx, :sideband), fds) do
+            :ok -> {:ok, enc}
+            {:error, reason, _} -> {:error, reason}
+          end
+        after
+          release_pending_fds(fds)
+        end
+
+      {:error, _} = err ->
+        err
+    end
+  end
+
+  defp do_encode_args([], [], _ctx, acc, fds), do: {:ok, Enum.reverse(acc), fds}
+
+  defp do_encode_args([t | ts], [v | vs], ctx, acc, fds) do
+    case encode_value_acc(t, v, ctx, fds) do
+      {:ok, enc, fds2} -> do_encode_args(ts, vs, ctx, [enc | acc], fds2)
+      {:error, reason, fds2} -> {:error, reason, fds2}
+    end
+  end
+
   @spec encode_value(term(), term(), map()) :: {:ok, iodata()} | {:error, term()}
-  def encode_value(:void, _val, _ctx), do: {:ok, <<>>}
-  def encode_value(:bool, true, _ctx), do: {:ok, <<1>>}
-  def encode_value(:bool, false, _ctx), do: {:ok, <<0>>}
+  def encode_value(type, val, ctx) do
+    case encode_value_acc(type, val, ctx, []) do
+      {:ok, enc, []} ->
+        {:ok, enc}
 
-  def encode_value(:u8, v, _ctx) when is_integer(v) and v >= 0 and v <= 0xFF,
-    do: {:ok, <<v::8-unsigned-little>>}
+      {:ok, enc, fds_rev} ->
+        fds = Enum.reverse(fds_rev)
 
-  def encode_value(:u16, v, _ctx) when is_integer(v) and v >= 0 and v <= 0xFFFF,
-    do: {:ok, <<v::16-unsigned-little>>}
+        try do
+          case commit_pending_fds(Map.get(ctx, :sideband), fds) do
+            :ok -> {:ok, enc}
+            {:error, reason, _} -> {:error, reason}
+          end
+        after
+          release_pending_fds(fds)
+        end
 
-  def encode_value(:u32, v, _ctx) when is_integer(v) and v >= 0 and v <= 0xFFFF_FFFF,
-    do: {:ok, <<v::32-unsigned-little>>}
+      {:error, reason, fds_rev} ->
+        release_pending_fds(fds_rev)
+        {:error, reason}
+    end
+  end
 
-  def encode_value(:u64, v, _ctx) when is_integer(v) and v >= 0 and v <= 0xFFFF_FFFF_FFFF_FFFF,
-    do: {:ok, <<v::64-unsigned-little>>}
+  defp encode_value_acc(:void, _val, _ctx, fds), do: {:ok, <<>>, fds}
+  defp encode_value_acc(:bool, true, _ctx, fds), do: {:ok, <<1>>, fds}
+  defp encode_value_acc(:bool, false, _ctx, fds), do: {:ok, <<0>>, fds}
 
-  def encode_value(:i8, v, _ctx) when is_integer(v) and v >= -128 and v <= 127,
-    do: {:ok, <<v::8-signed-little>>}
+  defp encode_value_acc(:u8, v, _ctx, fds) when is_integer(v) and v >= 0 and v <= 0xFF,
+    do: {:ok, <<v::8-unsigned-little>>, fds}
 
-  def encode_value(:i16, v, _ctx) when is_integer(v) and v >= -32768 and v <= 32767,
-    do: {:ok, <<v::16-signed-little>>}
+  defp encode_value_acc(:u16, v, _ctx, fds) when is_integer(v) and v >= 0 and v <= 0xFFFF,
+    do: {:ok, <<v::16-unsigned-little>>, fds}
 
-  def encode_value(:i32, v, _ctx)
-      when is_integer(v) and v >= -2_147_483_648 and v <= 2_147_483_647,
-      do: {:ok, <<v::32-signed-little>>}
+  defp encode_value_acc(:u32, v, _ctx, fds) when is_integer(v) and v >= 0 and v <= 0xFFFF_FFFF,
+    do: {:ok, <<v::32-unsigned-little>>, fds}
 
-  def encode_value(:i64, v, _ctx)
-      when is_integer(v) and v >= -9_223_372_036_854_775_808 and v <= 9_223_372_036_854_775_807,
-      do: {:ok, <<v::64-signed-little>>}
+  defp encode_value_acc(:u64, v, _ctx, fds)
+       when is_integer(v) and v >= 0 and v <= 0xFFFF_FFFF_FFFF_FFFF,
+       do: {:ok, <<v::64-unsigned-little>>, fds}
 
-  def encode_value(:f32, :nan, _ctx), do: {:ok, <<0x00, 0x00, 0xC0, 0x7F>>}
-  def encode_value(:f32, :infinity, _ctx), do: {:ok, <<0x00, 0x00, 0x80, 0x7F>>}
-  def encode_value(:f32, :neg_infinity, _ctx), do: {:ok, <<0x00, 0x00, 0x80, 0xFF>>}
+  defp encode_value_acc(:i8, v, _ctx, fds) when is_integer(v) and v >= -128 and v <= 127,
+    do: {:ok, <<v::8-signed-little>>, fds}
 
-  def encode_value(:f32, v, _ctx) when is_number(v) do
+  defp encode_value_acc(:i16, v, _ctx, fds) when is_integer(v) and v >= -32768 and v <= 32767,
+    do: {:ok, <<v::16-signed-little>>, fds}
+
+  defp encode_value_acc(:i32, v, _ctx, fds)
+       when is_integer(v) and v >= -2_147_483_648 and v <= 2_147_483_647,
+       do: {:ok, <<v::32-signed-little>>, fds}
+
+  defp encode_value_acc(:i64, v, _ctx, fds)
+       when is_integer(v) and v >= -9_223_372_036_854_775_808 and v <= 9_223_372_036_854_775_807,
+       do: {:ok, <<v::64-signed-little>>, fds}
+
+  defp encode_value_acc(:f32, :nan, _ctx, fds), do: {:ok, <<0x00, 0x00, 0xC0, 0x7F>>, fds}
+  defp encode_value_acc(:f32, :infinity, _ctx, fds), do: {:ok, <<0x00, 0x00, 0x80, 0x7F>>, fds}
+
+  defp encode_value_acc(:f32, :neg_infinity, _ctx, fds),
+    do: {:ok, <<0x00, 0x00, 0x80, 0xFF>>, fds}
+
+  defp encode_value_acc(:f32, v, _ctx, fds) when is_number(v) do
     try do
       f = v / 1
 
       if abs(f) <= @f32_max do
-        {:ok, <<f::32-float-little>>}
+        {:ok, <<f::32-float-little>>, fds}
       else
-        {:error, {:float_overflow, :f32, v}}
+        {:error, {:float_overflow, :f32, v}, fds}
       end
     rescue
-      ArithmeticError -> {:error, {:float_overflow, :f32, v}}
+      ArithmeticError -> {:error, {:float_overflow, :f32, v}, fds}
     end
   end
 
-  def encode_value(:f64, :nan, _ctx),
-    do: {:ok, <<0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0xF8, 0x7F>>}
+  defp encode_value_acc(:f64, :nan, _ctx, fds),
+    do: {:ok, <<0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0xF8, 0x7F>>, fds}
 
-  def encode_value(:f64, :infinity, _ctx),
-    do: {:ok, <<0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0xF0, 0x7F>>}
+  defp encode_value_acc(:f64, :infinity, _ctx, fds),
+    do: {:ok, <<0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0xF0, 0x7F>>, fds}
 
-  def encode_value(:f64, :neg_infinity, _ctx),
-    do: {:ok, <<0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0xF0, 0xFF>>}
+  defp encode_value_acc(:f64, :neg_infinity, _ctx, fds),
+    do: {:ok, <<0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0xF0, 0xFF>>, fds}
 
-  def encode_value(:f64, v, _ctx) when is_number(v) do
+  defp encode_value_acc(:f64, v, _ctx, fds) when is_number(v) do
     try do
-      {:ok, <<v / 1::64-float-little>>}
+      {:ok, <<v / 1::64-float-little>>, fds}
     rescue
-      ArithmeticError -> {:error, {:float_overflow, :f64, v}}
+      ArithmeticError -> {:error, {:float_overflow, :f64, v}, fds}
     end
   end
 
-  def encode_value(:bytes, v, _ctx) when is_binary(v) do
+  defp encode_value_acc(:bytes, v, _ctx, fds) when is_binary(v) do
     len = byte_size(v)
 
     if len <= @max_frame_bytes do
-      {:ok, [<<len::32-little>>, v]}
+      {:ok, [<<len::32-little>>, v], fds}
     else
-      {:error, :frame_too_large}
+      {:error, :frame_too_large, fds}
     end
   end
 
-  def encode_value({:handle, expected_type}, %Handle{} = h, ctx) do
+  defp encode_value_acc(:shm_slice, %ShmBuf{resource: res, size: size}, %{sideband: sb}, fds)
+       when not is_nil(sb) do
+    tag = :erlang.unique_integer([:positive, :monotonic])
+    {:ok, <<tag::64-little, size::64-little>>, [{tag, res, nil} | fds]}
+  end
+
+  defp encode_value_acc(:shm_slice, bin, %{sideband: sb}, fds)
+       when is_binary(bin) and not is_nil(sb) do
+    case ShmBuf.from_binary(bin) do
+      {:ok, %ShmBuf{resource: res, size: size} = tmp} ->
+        tag = :erlang.unique_integer([:positive, :monotonic])
+        {:ok, <<tag::64-little, size::64-little>>, [{tag, res, tmp} | fds]}
+
+      {:error, reason} ->
+        {:error, reason, fds}
+    end
+  end
+
+  defp encode_value_acc(:shm_slice, _, _ctx, fds), do: {:error, :shm_sideband_unavailable, fds}
+
+  defp encode_value_acc(:dmabuf_fd, %DmaBuf{resource: res}, %{sideband: sb}, fds)
+       when not is_nil(sb) do
+    tag = :erlang.unique_integer([:positive, :monotonic])
+    {:ok, <<tag::64-little>>, [{tag, res, nil} | fds]}
+  end
+
+  defp encode_value_acc(:dmabuf_fd, _, _ctx, fds), do: {:error, :shm_sideband_unavailable, fds}
+
+  defp encode_value_acc({:handle, expected_type}, %Handle{} = h, ctx, fds) do
     cond do
       h.type != expected_type ->
-        {:error, {:invalid_handle_type, expected: expected_type, got: h.type}}
+        {:error, {:invalid_handle_type, expected: expected_type, got: h.type}, fds}
 
       Map.has_key?(ctx, :worker) and h.worker != ctx.worker ->
-        {:error, :wrong_worker_handle}
+        {:error, :wrong_worker_handle, fds}
 
       Map.has_key?(ctx, :session_gen) and h.session_gen != ctx.session_gen ->
-        {:error, :stale_handle}
+        {:error, :stale_handle, fds}
 
       true ->
-        {:ok, <<h.id::32-little, h.generation::32-little>>}
+        {:ok, <<h.id::32-little, h.generation::32-little>>, fds}
     end
   end
 
-  def encode_value({:optional, _inner}, nil, _ctx), do: {:ok, <<0>>}
+  defp encode_value_acc({:optional, _inner}, nil, _ctx, fds), do: {:ok, <<0>>, fds}
 
-  def encode_value({:optional, inner}, val, ctx) do
-    with {:ok, enc} <- encode_value(inner, val, ctx) do
-      {:ok, [<<1>>, enc]}
+  defp encode_value_acc({:optional, inner}, val, ctx, fds) do
+    case encode_value_acc(inner, val, ctx, fds) do
+      {:ok, enc, fds2} -> {:ok, [<<1>>, enc], fds2}
+      {:error, reason, fds2} -> {:error, reason, fds2}
     end
   end
 
-  def encode_value({:list, inner, _min_bytes}, list, ctx) when is_list(list) do
-    encode_list(list, inner, ctx, 0, [])
+  # Fast paths for homogeneous numeric lists (zero per-element tuple allocation)
+  defp encode_value_acc({:list, :u8, _}, list, _ctx, fds) when is_list(list),
+    do: encode_int_list(list, 0, 0xFF, :u8, 0, <<>>, fds)
+
+  defp encode_value_acc({:list, :u16, _}, list, _ctx, fds) when is_list(list),
+    do: encode_int_list(list, 0, 0xFFFF, :u16, 0, <<>>, fds)
+
+  defp encode_value_acc({:list, :u32, _}, list, _ctx, fds) when is_list(list),
+    do: encode_int_list(list, 0, 0xFFFF_FFFF, :u32, 0, <<>>, fds)
+
+  defp encode_value_acc({:list, :u64, _}, list, _ctx, fds) when is_list(list),
+    do: encode_int_list(list, 0, 0xFFFF_FFFF_FFFF_FFFF, :u64, 0, <<>>, fds)
+
+  defp encode_value_acc({:list, :i8, _}, list, _ctx, fds) when is_list(list),
+    do: encode_int_list(list, -128, 127, :i8, 0, <<>>, fds)
+
+  defp encode_value_acc({:list, :i16, _}, list, _ctx, fds) when is_list(list),
+    do: encode_int_list(list, -32768, 32767, :i16, 0, <<>>, fds)
+
+  defp encode_value_acc({:list, :i32, _}, list, _ctx, fds) when is_list(list),
+    do: encode_int_list(list, -2_147_483_648, 2_147_483_647, :i32, 0, <<>>, fds)
+
+  defp encode_value_acc({:list, :i64, _}, list, _ctx, fds) when is_list(list),
+    do:
+      encode_int_list(
+        list,
+        -9_223_372_036_854_775_808,
+        9_223_372_036_854_775_807,
+        :i64,
+        0,
+        <<>>,
+        fds
+      )
+
+  defp encode_value_acc({:list, inner, _min_bytes}, list, ctx, fds) when is_list(list) do
+    encode_list(list, inner, ctx, 0, [], fds)
   end
 
-  def encode_value({:enum, _tuple, by_name, variants}, val, _ctx)
-      when is_atom(val) or is_binary(val) do
+  defp encode_value_acc({:enum, _tuple, by_name, variants}, val, _ctx, fds)
+       when is_atom(val) or is_binary(val) do
     case Map.fetch(by_name, val) do
-      {:ok, idx} -> {:ok, <<idx::32-little>>}
-      :error -> {:error, {:invalid_enum_value, val, expected: variants}}
+      {:ok, idx} -> {:ok, <<idx::32-little>>, fds}
+      :error -> {:error, {:invalid_enum_value, val, expected: variants}, fds}
     end
   end
 
-  def encode_value({:struct, fields}, val, ctx) when is_map(val) do
-    encode_struct_fields(fields, val, ctx, [])
+  defp encode_value_acc({:struct, fields}, val, ctx, fds) when is_map(val) do
+    encode_struct_fields(fields, val, ctx, [], fds)
   end
 
-  def encode_value(type, val, _ctx) do
-    {:error, {:invalid_argument_type, expected: type, got: val}}
+  defp encode_value_acc(type, val, _ctx, fds) do
+    {:error, {:invalid_argument_type, expected: type, got: val}, fds}
   end
 
-  defp encode_list([], _inner, _ctx, count, acc) do
+  defp encode_int_list([], _min, _max, _tag, count, acc, fds) do
     if count <= @max_slice_elements do
-      {:ok, [<<count::32-little>> | Enum.reverse(acc)]}
+      {:ok, [<<count::32-little>>, acc], fds}
     else
-      {:error, :frame_too_large}
+      {:error, :frame_too_large, fds}
     end
   end
 
-  defp encode_list([item | rest], inner, ctx, count, acc) do
-    case encode_value(inner, item, ctx) do
-      {:ok, enc} -> encode_list(rest, inner, ctx, count + 1, [enc | acc])
-      {:error, _} = err -> err
+  defp encode_int_list([v | rest], min, max, tag, count, acc, fds)
+       when is_integer(v) and v >= min and v <= max do
+    next =
+      case tag do
+        :u8 -> <<acc::binary, v::8-unsigned-little>>
+        :u16 -> <<acc::binary, v::16-unsigned-little>>
+        :u32 -> <<acc::binary, v::32-unsigned-little>>
+        :u64 -> <<acc::binary, v::64-unsigned-little>>
+        :i8 -> <<acc::binary, v::8-signed-little>>
+        :i16 -> <<acc::binary, v::16-signed-little>>
+        :i32 -> <<acc::binary, v::32-signed-little>>
+        :i64 -> <<acc::binary, v::64-signed-little>>
+      end
+
+    encode_int_list(rest, min, max, tag, count + 1, next, fds)
+  end
+
+  defp encode_int_list([bad | _], _min, _max, tag, _count, _acc, fds) do
+    {:error, {:invalid_argument_type, expected: tag, got: bad}, fds}
+  end
+
+  defp encode_list([], _inner, _ctx, count, acc, fds) do
+    if count <= @max_slice_elements do
+      {:ok, [<<count::32-little>> | Enum.reverse(acc)], fds}
+    else
+      {:error, :frame_too_large, fds}
     end
   end
 
-  defp encode_struct_fields([], _map, _ctx, acc), do: {:ok, Enum.reverse(acc)}
+  defp encode_list([item | rest], inner, ctx, count, acc, fds) do
+    case encode_value_acc(inner, item, ctx, fds) do
+      {:ok, enc, fds2} -> encode_list(rest, inner, ctx, count + 1, [enc | acc], fds2)
+      {:error, reason, fds2} -> {:error, reason, fds2}
+    end
+  end
 
-  defp encode_struct_fields([{atom_key, str_key, ftype} | rest], map, ctx, acc) do
+  defp encode_struct_fields([], _map, _ctx, acc, fds), do: {:ok, Enum.reverse(acc), fds}
+
+  defp encode_struct_fields([{atom_key, str_key, ftype} | rest], map, ctx, acc, fds) do
     fval_res =
       case Map.fetch(map, atom_key) do
         {:ok, _} = ok -> ok
@@ -384,19 +591,16 @@ defmodule Zigris.Wire do
 
     case fval_res do
       {:ok, fval} ->
-        case encode_value(ftype, fval, ctx) do
-          {:ok, enc} -> encode_struct_fields(rest, map, ctx, [enc | acc])
-          {:error, _} = err -> err
+        case encode_value_acc(ftype, fval, ctx, fds) do
+          {:ok, enc, fds2} -> encode_struct_fields(rest, map, ctx, [enc | acc], fds2)
+          {:error, reason, fds2} -> {:error, reason, fds2}
         end
 
       :error ->
-        {:error, {:missing_struct_field, str_key}}
+        {:error, {:missing_struct_field, str_key}, fds}
     end
   end
 
-  @doc """
-  Decodes a return payload using a pre-compiled return type descriptor.
-  """
   @spec decode_return(term(), binary(), map()) :: {:ok, term()} | {:error, term()}
   def decode_return(compiled_type, bin, ctx) when is_binary(bin) do
     case decode_value(compiled_type, bin, ctx) do
@@ -406,9 +610,6 @@ defmodule Zigris.Wire do
     end
   end
 
-  @doc """
-  Decodes a single value using a pre-compiled type descriptor (zero runtime atom creation).
-  """
   @spec decode_value(term(), binary(), map()) :: {:ok, term(), binary()} | {:error, term()}
   def decode_value(:void, bin, _ctx), do: {:ok, :ok, bin}
   def decode_value(:bool, <<0, rest::binary>>, _ctx), do: {:ok, false, rest}
@@ -438,6 +639,22 @@ defmodule Zigris.Wire do
     {:ok, data, tail}
   end
 
+  # ShmOut mode 0: inline bytes (macOS / Windows / stdio-only)
+  def decode_value(:shm_out, <<0, len::32-little, rest::binary>>, _ctx)
+      when byte_size(rest) >= len do
+    <<data::binary-size(^len), tail::binary>> = rest
+    {:ok, data, tail}
+  end
+
+  # ShmOut mode 1: Linux kernel-sealed zero-copy memfd passed via SCM_RIGHTS
+  def decode_value(:shm_out, <<1, tag::64-little, len::64-little, rest::binary>>, %{sideband: sb})
+      when not is_nil(sb) do
+    case ShmNif.sideband_recv_sealed_binary(sb, tag, len, 2_000) do
+      {:ok, zero_copy_bin} -> {:ok, zero_copy_bin, rest}
+      {:error, reason} -> {:error, {:shm_recv_failed, reason}}
+    end
+  end
+
   def decode_value({:handle, type_name}, <<id::32-little, gen::32-little, rest::binary>>, ctx) do
     handle = %Handle{
       id: id,
@@ -454,6 +671,29 @@ defmodule Zigris.Wire do
 
   def decode_value({:optional, inner}, <<1, rest::binary>>, ctx) do
     decode_value(inner, rest, ctx)
+  end
+
+  # Specialized binary-comprehension fast paths for homogeneous numeric lists
+  def decode_value({:list, num_type, elem_bytes}, <<count::32-little, rest::binary>>, _ctx)
+      when num_type in [:u8, :u16, :u32, :u64, :i8, :i16, :i32, :i64] and
+             count <= @max_slice_elements and
+             count <= div(byte_size(rest), elem_bytes) do
+    byte_len = count * elem_bytes
+    <<chunk::binary-size(^byte_len), tail::binary>> = rest
+
+    vals =
+      case num_type do
+        :u8 -> :binary.bin_to_list(chunk)
+        :u16 -> for <<v::16-unsigned-little <- chunk>>, do: v
+        :u32 -> for <<v::32-unsigned-little <- chunk>>, do: v
+        :u64 -> for <<v::64-unsigned-little <- chunk>>, do: v
+        :i8 -> for <<v::8-signed-little <- chunk>>, do: v
+        :i16 -> for <<v::16-signed-little <- chunk>>, do: v
+        :i32 -> for <<v::32-signed-little <- chunk>>, do: v
+        :i64 -> for <<v::64-signed-little <- chunk>>, do: v
+      end
+
+    {:ok, vals, tail}
   end
 
   def decode_value({:list, inner, min_bytes}, <<count::32-little, rest::binary>>, ctx)
@@ -475,9 +715,6 @@ defmodule Zigris.Wire do
     {:error, {:truncated_or_invalid_reply, type}}
   end
 
-  @doc """
-  Recursively collects all `%Zigris.Handle{}` references contained in a decoded term.
-  """
   @spec collect_handles(term()) :: [Handle.t()]
   def collect_handles(%Handle{} = h), do: [h]
   def collect_handles(list) when is_list(list), do: Enum.flat_map(list, &collect_handles/1)

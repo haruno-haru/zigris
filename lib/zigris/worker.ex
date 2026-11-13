@@ -3,24 +3,34 @@ defmodule Zigris.Worker do
   Zero-parser macro generating strongly-typed Elixir functions and `@spec`s
   directly from a compiled Zig worker's SHA-256-verified Manifest.
 
-  For every exported Zig function `foo(ctx, a, b)`, Zigris generates:
-  - `foo(worker, a, b, opts \\ [])` returning `{:ok, value} | {:error, reason}`
-  - `foo!(worker, a, b, opts \\ [])` returning `value` or raising `Zigris.CrashError` / `Zigris.CallError`
+  Generated functions seamlessly accept either a single `Zigris.Session` pid/name
+  or a supervised `Zigris.Pool` handle returned by `start_pool/1`.
   """
 
-  alias Zigris.{Compiler, Policy}
+  alias Zigris.{Compiler, Policy, Pool, Session}
 
   @reserved_names MapSet.new([
                     "start_link",
+                    "start_pool",
                     "stop",
                     "stats",
                     "describe",
                     "drop_handle",
                     "__manifest__",
-                    "__zigris_build__"
+                    "__zigris_build__",
+                    "__zigris_profiles__"
                   ])
 
   @valid_fn_ident ~r/^[a-z][a-z0-9_]*$/
+
+  @doc false
+  def dispatch_call({:zigris_pool, _, _, _, _} = pool, fn_name, args, opts) do
+    Pool.call(pool, fn_name, args, opts)
+  end
+
+  def dispatch_call(worker, fn_name, args, opts) do
+    Session.call(worker, fn_name, args, opts)
+  end
 
   @doc false
   def validate_exported_fn_name!(name, file, line) do
@@ -58,6 +68,9 @@ defmodule Zigris.Worker do
   def type_to_spec_ast("f32"), do: quote(do: float() | :nan | :infinity | :neg_infinity)
   def type_to_spec_ast("f64"), do: quote(do: float() | :nan | :infinity | :neg_infinity)
   def type_to_spec_ast("bytes"), do: quote(do: binary())
+  def type_to_spec_ast("shm_slice"), do: quote(do: Zigris.ShmBuf.t() | binary())
+  def type_to_spec_ast("shm_out"), do: quote(do: binary())
+  def type_to_spec_ast("dmabuf_fd"), do: quote(do: Zigris.DmaBuf.t())
   def type_to_spec_ast(%{"handle" => _}), do: quote(do: Zigris.Handle.t())
 
   def type_to_spec_ast(%{"optional" => inner}) do
@@ -158,66 +171,66 @@ defmodule Zigris.Worker do
       @zigris_build build
       @zigris_host_policy host_policy
       @zigris_limits Keyword.get(opts, :limits, [])
+      @zigris_profiles Keyword.get(opts, :profiles, [])
+      @zigris_zig_path zig_path
 
-      @doc """
-      Returns the compile-time extracted manifest for this Zigris worker module.
-      """
       @spec __manifest__() :: Zigris.Manifest.t()
       def __manifest__, do: @zigris_build.manifest
 
-      @doc """
-      Returns the compiled worker binary path and provenance checksum.
-      """
       @spec __zigris_build__() :: map()
       def __zigris_build__, do: @zigris_build
 
-      @doc """
-      Starts an isolated worker session for this module.
-      Only `:name` and `:limits` may be customized at runtime; binary path,
-      SHA-256 provenance, manifest, and security policy are locked at compile time.
-      """
+      @spec __zigris_profiles__() :: [atom()]
+      def __zigris_profiles__, do: @zigris_profiles
+
       @spec start_link(keyword()) :: GenServer.on_start()
       def start_link(start_opts \\ []) do
-        safe_runtime_opts = Keyword.take(start_opts, [:name, :limits])
+        safe_opts = Keyword.take(start_opts, [:name, :limits, :callbacks])
+        Zigris.Session.start_link(build_runtime_opts(safe_opts))
+      end
 
+      @spec start_pool(keyword()) :: {:ok, Zigris.Pool.pool_ref()} | {:error, term()}
+      def start_pool(pool_opts \\ []) do
+        safe_opts = Keyword.take(pool_opts, [:name, :size, :limits, :callbacks])
+        Zigris.Pool.start_link(build_runtime_opts(safe_opts))
+      end
+
+      defp build_runtime_opts(safe_opts) do
         base = [
           binary_path: @zigris_build.binary_path,
           expected_sha256: @zigris_build.binary_sha256,
           manifest: @zigris_build.manifest,
           policy: @zigris_host_policy,
-          limits: Keyword.merge(@zigris_limits, Keyword.get(safe_runtime_opts, :limits, []))
+          limits: Keyword.merge(@zigris_limits, Keyword.get(safe_opts, :limits, [])),
+          callbacks: Keyword.get(safe_opts, :callbacks, %{})
         ]
 
-        final_opts =
-          case Keyword.fetch(safe_runtime_opts, :name) do
-            {:ok, name} -> Keyword.put(base, :name, name)
-            :error -> base
+        base
+        |> then(fn acc ->
+          case Keyword.fetch(safe_opts, :name) do
+            {:ok, n} -> Keyword.put(acc, :name, n)
+            :error -> acc
           end
-
-        Zigris.Session.start_link(final_opts)
+        end)
+        |> then(fn acc ->
+          case Keyword.fetch(safe_opts, :size) do
+            {:ok, s} -> Keyword.put(acc, :size, s)
+            :error -> acc
+          end
+        end)
       end
 
-      @doc """
-      Stops the worker session cleanly.
-      """
-      @spec stop(GenServer.server()) :: :ok
+      @spec stop(GenServer.server() | Zigris.Pool.pool_ref()) :: :ok
+      def stop({:zigris_pool, _, _, _, _} = pool), do: Zigris.Pool.stop(pool)
       def stop(worker), do: Zigris.Session.stop(worker)
 
-      @doc """
-      Queries live runtime stats (`active_handles`, `total_calls`, `arena_peak_bytes`).
-      """
-      @spec stats(GenServer.server()) :: {:ok, map()} | {:error, term()}
+      @spec stats(GenServer.server() | Zigris.Pool.pool_ref()) :: {:ok, map()} | {:error, term()}
+      def stats({:zigris_pool, _, _, _, _} = pool), do: Zigris.Pool.stats(pool)
       def stats(worker), do: Zigris.Session.stats(worker)
 
-      @doc """
-      Queries the running worker's live manifest via `SYS_DESCRIBE`.
-      """
       @spec describe(GenServer.server()) :: {:ok, Zigris.Manifest.t()} | {:error, term()}
       def describe(worker), do: Zigris.Session.describe(worker)
 
-      @doc """
-      Explicitly releases an opaque handle inside the worker.
-      """
       @spec drop_handle(GenServer.server(), Zigris.Handle.t()) :: :ok | {:error, term()}
       def drop_handle(worker, handle), do: Zigris.Session.drop_handle(worker, handle)
 
@@ -230,29 +243,28 @@ defmodule Zigris.Worker do
         arg_specs = Enum.map(func["args"], &Zigris.Worker.type_to_spec_ast(&1["type"]))
         ret_spec = Zigris.Worker.type_to_spec_ast(func["return"])
 
-        @doc """
-        Calls Zig function `#{func["name"]}/#{arg_count}` in the isolated worker.
-        """
-        @spec unquote(fn_name)(GenServer.server(), unquote_splicing(arg_specs), keyword()) ::
-                {:ok, unquote(ret_spec)} | {:error, term()}
-        def unquote(fn_name)(worker, unquote_splicing(arg_vars), call_opts \\ []) do
-          Zigris.Session.call(
-            worker,
+        @spec unquote(fn_name)(
+                GenServer.server() | Zigris.Pool.pool_ref(),
+                unquote_splicing(arg_specs),
+                keyword()
+              ) :: {:ok, unquote(ret_spec)} | {:error, term()}
+        def unquote(fn_name)(target, unquote_splicing(arg_vars), call_opts \\ []) do
+          Zigris.Worker.dispatch_call(
+            target,
             unquote(func["name"]),
             [unquote_splicing(arg_vars)],
             call_opts
           )
         end
 
-        @doc """
-        Bang variant of `#{func["name"]}/#{arg_count + 1}`. Raises `Zigris.CrashError`
-        if the worker crashes or `Zigris.CallError` on non-crash errors.
-        """
-        @spec unquote(bang_name)(GenServer.server(), unquote_splicing(arg_specs), keyword()) ::
-                unquote(ret_spec)
-        def unquote(bang_name)(worker, unquote_splicing(arg_vars), call_opts \\ []) do
-          case Zigris.Session.call(
-                 worker,
+        @spec unquote(bang_name)(
+                GenServer.server() | Zigris.Pool.pool_ref(),
+                unquote_splicing(arg_specs),
+                keyword()
+              ) :: unquote(ret_spec)
+        def unquote(bang_name)(target, unquote_splicing(arg_vars), call_opts \\ []) do
+          case Zigris.Worker.dispatch_call(
+                 target,
                  unquote(func["name"]),
                  [unquote_splicing(arg_vars)],
                  call_opts
