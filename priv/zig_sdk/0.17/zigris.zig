@@ -44,9 +44,33 @@ pub fn Handle(comptime T: type) type {
     };
 }
 
+/// Ownership wrapper for returning a managed stateful resource from a Zig function
+/// without requiring `*zigris.Ctx`. Return via `zigris.own(MyState{ ... })` and accept
+/// `*MyState` or `*const MyState` directly in subsequent functions.
+pub fn Resource(comptime T: type) type {
+    return struct {
+        pub const __zigris_resource_marker = true;
+        pub const InnerType = T;
+
+        value: T,
+    };
+}
+
+/// Wraps a value into a managed `Resource(T)` automatically tracked in `HandleTable`.
+pub fn own(value: anytype) Resource(@TypeOf(value)) {
+    return .{ .value = value };
+}
+
 pub fn isHandleType(comptime T: type) bool {
     return switch (@typeInfo(T)) {
         .@"struct" => @hasDecl(T, "__zigris_handle_marker") and T.__zigris_handle_marker,
+        else => false,
+    };
+}
+
+pub fn isResourceType(comptime T: type) bool {
+    return switch (@typeInfo(T)) {
+        .@"struct" => @hasDecl(T, "__zigris_resource_marker") and T.__zigris_resource_marker,
         else => false,
     };
 }
@@ -166,9 +190,13 @@ pub const HandleTable = struct {
     }
 
     pub fn get(self: *HandleTable, comptime T: type, handle: Handle(T)) !*T {
-        if (handle.id >= self.entries.items.len) return error.StaleHandle;
-        const e = &self.entries.items[handle.id];
-        if (!e.active or e.generation != handle.generation) return error.StaleHandle;
+        return self.getRaw(T, handle.id, handle.generation);
+    }
+
+    pub fn getRaw(self: *HandleTable, comptime T: type, id: u32, generation: u32) !*T {
+        if (id >= self.entries.items.len) return error.StaleHandle;
+        const e = &self.entries.items[id];
+        if (!e.active or e.generation != generation) return error.StaleHandle;
         if (e.type_id != typeId(T)) return error.InvalidHandleType;
         return @ptrCast(@alignCast(e.ptr.?));
     }
@@ -241,7 +269,8 @@ const DeferredQueue = struct {
     }
 };
 
-/// Per-request context passed to exported Zigris worker functions.
+/// Per-request context optionally accepted as parameter 0 by exported Zigris functions
+/// that need streaming events (`emit`), reverse callbacks (`callElixir`), or explicit `ShmOut`.
 pub const Ctx = struct {
     arena: std.mem.Allocator,
     allocator: std.mem.Allocator,
@@ -271,7 +300,6 @@ pub const Ctx = struct {
 
     /// Allocates a zero-copy sealed shared-memory output buffer (`memfd` on Linux,
     /// automatic inline fallback on macOS/Windows or stdio-only sessions).
-    /// Registered in the request cleanup list so failed calls never leak FDs or mmaps.
     pub fn allocShm(self: *Ctx, len: usize) !ShmOut {
         var out = try shm.Sideband.allocOutput(len, self.arena);
         self.shm_cleanup.trackOut(out) catch |err| {
@@ -296,9 +324,8 @@ pub const Ctx = struct {
 
     /// Synchronously invokes a registered Elixir callback function (`0x31 CALLBACK_CALL`)
     /// and waits for its `0x32 CALLBACK_REPLY` decoded into `RetT`.
-    /// Payload sent to Elixir: `[parent_req_id: u32][name_len: u16][name][payload_bytes]`.
     pub fn callElixir(self: *Ctx, comptime RetT: type, name: []const u8, payload: []const u8) !RetT {
-        comptime wire.validateWireType(RetT, isHandleType, .input, true, false);
+        comptime wire.validateWireType(RetT, isHandleType, isResourceType, &.{}, .input, true, false);
         if (name.len > std.math.maxInt(u16)) return error.FrameTooLarge;
 
         const cb_id = self.cb_seq.*;
@@ -314,7 +341,6 @@ pub const Ctx = struct {
             return error.WriteFailed;
         }
 
-        // Wait for matching CALLBACK_REPLY while preserving any interleaved frames in FIFO order
         var hdr_buf: [wire.header_size]u8 = undefined;
         while (true) {
             const got = try self.fd_reader.readExact(&hdr_buf);
@@ -340,7 +366,16 @@ pub const Ctx = struct {
                     var r = wire.Reader.init(body);
                     const status = try r.readInt(u8);
                     if (status == 0) {
-                        const val = try wire.decodeValue(RetT, &r, self.arena, self.shm_cleanup, isHandleType);
+                        const val = try wire.decodeValue(
+                            RetT,
+                            &r,
+                            self.arena,
+                            self.shm_cleanup,
+                            self.handles,
+                            isHandleType,
+                            isResourceType,
+                            &.{},
+                        );
                         if (r.remaining() != 0) return error.TrailingWireBytes;
                         return val;
                     } else {
@@ -354,6 +389,28 @@ pub const Ctx = struct {
         }
     }
 };
+
+const Param0Kind = enum {
+    none,
+    ctx,
+    allocator,
+};
+
+fn detectParam0(comptime F: type) Param0Kind {
+    const finfo = @typeInfo(F).@"fn";
+    if (finfo.param_types.len == 0) return .none;
+    const p0 = finfo.param_types[0] orelse return .none;
+    if (p0 == *Ctx) return .ctx;
+    if (p0 == std.mem.Allocator) return .allocator;
+    return .none;
+}
+
+fn wireParamStart(comptime F: type) usize {
+    return switch (detectParam0(F)) {
+        .none => 0,
+        .ctx, .allocator => 1,
+    };
+}
 
 fn isExportedRpcFn(comptime Mod: type, comptime decl_name: []const u8) bool {
     if (std.mem.eql(u8, decl_name, "main") or
@@ -369,23 +426,95 @@ fn isExportedRpcFn(comptime Mod: type, comptime decl_name: []const u8) bool {
     };
 }
 
-fn validateExportedFn(comptime Mod: type, comptime decl_name: []const u8) void {
+/// Collects all inner resource types T declared via `Handle(T)` or `Resource(T)`
+/// across exported functions so subsequent functions may accept `*T` / `*const T` directly.
+fn collectRegisteredResourceTypes(comptime Mod: type) []const type {
+    comptime {
+        var types: []const type = &.{};
+        const decls = @typeInfo(Mod).@"struct".decl_names;
+        for (decls) |dname| {
+            if (!isExportedRpcFn(Mod, dname)) continue;
+            const F = @TypeOf(@field(Mod, dname));
+            const finfo = @typeInfo(F).@"fn";
+            if (finfo.is_generic) continue;
+            const start = wireParamStart(F);
+            for (finfo.param_types[start..]) |opt_pt| {
+                if (opt_pt) |PT| {
+                    types = addResourceTypesFromType(types, PT);
+                }
+            }
+            if (finfo.return_type) |RT| {
+                const PayloadT = switch (@typeInfo(RT)) {
+                    .error_union => |eu| eu.payload,
+                    else => RT,
+                };
+                types = addResourceTypesFromType(types, PayloadT);
+            }
+        }
+        return types;
+    }
+}
+
+fn addResourceTypesFromType(comptime existing: []const type, comptime T: type) []const type {
+    comptime {
+        var acc = existing;
+        if (isHandleType(T) or isResourceType(T)) {
+            const inner = handleInnerType(T);
+            if (!wire.typeInList(inner, acc)) {
+                acc = acc ++ &[_]type{inner};
+            }
+            return acc;
+        }
+        switch (@typeInfo(T)) {
+            .optional => |opt| acc = addResourceTypesFromType(acc, opt.child),
+            .pointer => |ptr| {
+                if (ptr.size == .slice) {
+                    acc = addResourceTypesFromType(acc, ptr.child);
+                }
+            },
+            .@"struct" => |st| {
+                for (st.field_types) |FT| {
+                    acc = addResourceTypesFromType(acc, FT);
+                }
+            },
+            else => {},
+        }
+        return acc;
+    }
+}
+
+fn typeContainsResourceOrHandle(comptime T: type) bool {
+    comptime {
+        if (isHandleType(T) or isResourceType(T)) return true;
+        return switch (@typeInfo(T)) {
+            .optional => |opt| typeContainsResourceOrHandle(opt.child),
+            .pointer => |ptr| ptr.size == .slice and typeContainsResourceOrHandle(ptr.child),
+            .@"struct" => |st| blk: {
+                for (st.field_types) |FT| {
+                    if (typeContainsResourceOrHandle(FT)) break :blk true;
+                }
+                break :blk false;
+            },
+            else => false,
+        };
+    }
+}
+
+fn validateExportedFn(comptime Mod: type, comptime decl_name: []const u8, comptime resource_types: []const type) void {
     const F = @TypeOf(@field(Mod, decl_name));
     const finfo = @typeInfo(F).@"fn";
     if (finfo.is_generic) {
         @compileError("Zigris cannot export generic function '" ++ decl_name ++ "'");
     }
-    if (finfo.param_types.len == 0 or finfo.param_types[0] != *Ctx) {
-        @compileError("Zigris exported function '" ++ decl_name ++ "' must take `*zigris.Ctx` as its first parameter.");
-    }
-    inline for (finfo.param_types[1..]) |opt_pt| {
+    const start = wireParamStart(F);
+    inline for (finfo.param_types[start..]) |opt_pt| {
         const PT = opt_pt orelse @compileError("Zigris forbids anytype parameters in '" ++ decl_name ++ "'");
-        wire.validateWireType(PT, isHandleType, .input, false, true);
+        wire.validateWireType(PT, isHandleType, isResourceType, resource_types, .input, false, true);
     }
     const RT = finfo.return_type orelse @compileError("Zigris requires concrete return type in '" ++ decl_name ++ "'");
     switch (@typeInfo(RT)) {
-        .error_union => |eu| wire.validateWireType(eu.payload, isHandleType, .output, true, true),
-        else => wire.validateWireType(RT, isHandleType, .output, true, true),
+        .error_union => |eu| wire.validateWireType(eu.payload, isHandleType, isResourceType, resource_types, .output, true, true),
+        else => wire.validateWireType(RT, isHandleType, isResourceType, resource_types, .output, true, true),
     }
 }
 
@@ -417,49 +546,23 @@ fn policyToJsonComptime(comptime p: Policy) []const u8 {
     }
 }
 
-fn collectHandleNames(comptime Mod: type) []const []const u8 {
+fn collectHandleNames(comptime resource_types: []const type) []const []const u8 {
     comptime {
         var names: []const []const u8 = &.{};
-        const decls = @typeInfo(Mod).@"struct".decl_names;
-        for (decls) |dname| {
-            if (!isExportedRpcFn(Mod, dname)) continue;
-            const finfo = @typeInfo(@TypeOf(@field(Mod, dname))).@"fn";
-            for (finfo.param_types[1..]) |opt_pt| {
-                names = addHandleNamesFromType(names, opt_pt.?);
+        for (resource_types) |RT| {
+            const hname = wire.shortTypeName(RT);
+            var dup = false;
+            for (names) |item| {
+                if (std.mem.eql(u8, item, hname)) {
+                    dup = true;
+                    break;
+                }
             }
-            const RT = finfo.return_type.?;
-            const PayloadT = switch (@typeInfo(RT)) {
-                .error_union => |eu| eu.payload,
-                else => RT,
-            };
-            names = addHandleNamesFromType(names, PayloadT);
+            if (!dup) {
+                names = names ++ &[_][]const u8{hname};
+            }
         }
         return names;
-    }
-}
-
-fn addHandleNamesFromType(comptime existing: []const []const u8, comptime T: type) []const []const u8 {
-    comptime {
-        var acc = existing;
-        if (isHandleType(T)) {
-            const hname = wire.shortTypeName(handleInnerType(T));
-            for (acc) |item| {
-                if (std.mem.eql(u8, item, hname)) return acc;
-            }
-            acc = acc ++ &[_][]const u8{hname};
-            return acc;
-        }
-        switch (@typeInfo(T)) {
-            .optional => |opt| acc = addHandleNamesFromType(acc, opt.child),
-            .pointer => |ptr| acc = addHandleNamesFromType(acc, ptr.child),
-            .@"struct" => |st| {
-                for (st.field_types) |FT| {
-                    acc = addHandleNamesFromType(acc, FT);
-                }
-            },
-            else => {},
-        }
-        return acc;
     }
 }
 
@@ -473,7 +576,6 @@ fn errorSetJsonComptime(comptime RT: type) []const u8 {
                     for (enames, 0..) |ename, i| {
                         sorted[i] = wire.pascalToSnakeComptime(ename);
                     }
-                    // Canonical lexicographical sort so inferred error-set order never drifts across targets
                     var a: usize = 0;
                     while (a < sorted.len) : (a += 1) {
                         var b: usize = a + 1;
@@ -504,14 +606,15 @@ pub fn buildManifestJson(comptime Mod: type) struct { json: []const u8, abi_hash
     comptime {
         @setEvalBranchQuota(5_000_000);
         const decls = @typeInfo(Mod).@"struct".decl_names;
+        const resource_types = collectRegisteredResourceTypes(Mod);
 
         for (decls) |dname| {
             if (isExportedRpcFn(Mod, dname)) {
-                validateExportedFn(Mod, dname);
+                validateExportedFn(Mod, dname, resource_types);
             }
         }
 
-        const handle_names = collectHandleNames(Mod);
+        const handle_names = collectHandleNames(resource_types);
         var handles_json: []const u8 = "[";
         for (handle_names, 0..) |hname, i| {
             if (i > 0) handles_json = handles_json ++ ",";
@@ -524,15 +627,17 @@ pub fn buildManifestJson(comptime Mod: type) struct { json: []const u8, abi_hash
         var fn_id: u16 = 0;
         for (decls) |dname| {
             if (!isExportedRpcFn(Mod, dname)) continue;
-            const finfo = @typeInfo(@TypeOf(@field(Mod, dname))).@"fn";
+            const F = @TypeOf(@field(Mod, dname));
+            const finfo = @typeInfo(F).@"fn";
+            const start = wireParamStart(F);
 
             var args_json: []const u8 = "[";
-            for (finfo.param_types[1..], 0..) |opt_pt, arg_idx| {
+            for (finfo.param_types[start..], 0..) |opt_pt, arg_idx| {
                 if (arg_idx > 0) args_json = args_json ++ ",";
                 const PT = opt_pt.?;
                 const arg_name = std.fmt.comptimePrint("arg{d}", .{arg_idx});
                 args_json = args_json ++ "{\"name\":" ++ wire.jsonEscapeComptime(arg_name) ++
-                    ",\"type\":" ++ wire.comptimeTypeJson(PT, isHandleType, handleInnerType) ++ "}";
+                    ",\"type\":" ++ wire.comptimeTypeJson(PT, isHandleType, isResourceType, handleInnerType, resource_types) ++ "}";
             }
             args_json = args_json ++ "]";
 
@@ -541,7 +646,7 @@ pub fn buildManifestJson(comptime Mod: type) struct { json: []const u8, abi_hash
                 .error_union => |eu| eu.payload,
                 else => RT,
             };
-            const ret_json = wire.comptimeTypeJson(PayloadT, isHandleType, handleInnerType);
+            const ret_json = wire.comptimeTypeJson(PayloadT, isHandleType, isResourceType, handleInnerType, resource_types);
             const errs_json = errorSetJsonComptime(RT);
 
             if (fn_id > 0) {
@@ -643,27 +748,56 @@ fn dispatchCall(
     sideband_tainted: *bool,
 ) !void {
     const decls = @typeInfo(Mod).@"struct".decl_names;
+    const resource_types = comptime collectRegisteredResourceTypes(Mod);
     comptime var idx: u16 = 0;
     inline for (decls) |dname| {
         if (comptime isExportedRpcFn(Mod, dname)) {
             if (fn_id == idx) {
                 const func = @field(Mod, dname);
-                const finfo = @typeInfo(@TypeOf(func)).@"fn";
+                const F = @TypeOf(func);
+                const finfo = @typeInfo(F).@"fn";
+                const p0_kind = comptime detectParam0(F);
+                const start = comptime wireParamStart(F);
+                const RT = finfo.return_type.?;
+                const PayloadT = comptime switch (@typeInfo(RT)) {
+                    .error_union => |eu| eu.payload,
+                    else => RT,
+                };
+                const returns_persistent = comptime typeContainsResourceOrHandle(PayloadT);
+
                 const has_shm_input = comptime blk: {
-                    for (finfo.param_types[1..]) |opt_pt| {
-                        if (wire.typeContainsShmInput(opt_pt.?, isHandleType)) break :blk true;
+                    for (finfo.param_types[start..]) |opt_pt| {
+                        if (wire.typeContainsShmInput(opt_pt.?, isHandleType, isResourceType, resource_types)) break :blk true;
                     }
                     break :blk false;
                 };
 
                 var reader = wire.Reader.init(args_bytes);
-                var call_args: std.meta.ArgsTuple(@TypeOf(func)) = undefined;
-                call_args[0] = ctx;
+                var call_args: std.meta.ArgsTuple(F) = undefined;
+                switch (p0_kind) {
+                    .ctx => call_args[0] = ctx,
+                    // Resource constructors receive persistent ctx.allocator so owned memory survives arena reset!
+                    .allocator => call_args[0] = if (returns_persistent) ctx.allocator else ctx.arena,
+                    .none => {},
+                }
 
-                inline for (finfo.param_types[1..], 1..) |opt_pt, p_i| {
+                inline for (finfo.param_types[start..], start..) |opt_pt, p_i| {
                     const PT = opt_pt.?;
-                    call_args[p_i] = wire.decodeValue(PT, &reader, ctx.arena, ctx.shm_cleanup, isHandleType) catch |err| {
-                        if (comptime has_shm_input) sideband_tainted.* = true;
+                    call_args[p_i] = wire.decodeValue(
+                        PT,
+                        &reader,
+                        ctx.arena,
+                        ctx.shm_cleanup,
+                        ctx.handles,
+                        isHandleType,
+                        isResourceType,
+                        resource_types,
+                    ) catch |err| {
+                        if (comptime has_shm_input) {
+                            if (err == error.FdRecvFailed or err == error.ShmSidebandUnavailable) {
+                                sideband_tainted.* = true;
+                            }
+                        }
                         return err;
                     };
                 }
@@ -676,7 +810,6 @@ fn dispatchCall(
                 defer crash.clearCurrentRequest();
 
                 var sent_sideband_out = false;
-                const RT = finfo.return_type.?;
                 switch (@typeInfo(RT)) {
                     .error_union => |eu| {
                         const res = try @call(.auto, func, call_args);
@@ -687,8 +820,11 @@ fn dispatchCall(
                             req_id,
                             shm_out_seq,
                             ctx.shm_cleanup,
+                            ctx.handles,
+                            ctx.arena,
                             &sent_sideband_out,
                             isHandleType,
+                            isResourceType,
                         ) catch |err| {
                             if (sent_sideband_out) sideband_tainted.* = true;
                             return err;
@@ -703,8 +839,11 @@ fn dispatchCall(
                             req_id,
                             shm_out_seq,
                             ctx.shm_cleanup,
+                            ctx.handles,
+                            ctx.arena,
                             &sent_sideband_out,
                             isHandleType,
+                            isResourceType,
                         ) catch |err| {
                             if (sent_sideband_out) sideband_tainted.* = true;
                             return err;
@@ -912,7 +1051,6 @@ pub fn serve(comptime Mod: type) !void {
                     var ebuf: [255]u8 = undefined;
                     const ename = wire.pascalToSnakeBuf(@errorName(err), &ebuf);
                     if (!wire.writeFrameHandle(crash.rpc_out, .reply_err, hdr.req_id, ename)) return;
-                    // Exit cleanly if sideband queue could be desynchronized so Session respawns fresh
                     if (sideband_tainted or err == error.FdRecvFailed or err == error.FdSendFailed) {
                         return;
                     }
@@ -926,9 +1064,7 @@ pub fn serve(comptime Mod: type) !void {
                 }
                 reply_writer.shrinkIfOversized(256 * 1024);
             },
-            .cancel, .callback_reply => {
-                // Late cancel or stale callback_reply frames after completion are safely ignored
-            },
+            .cancel, .callback_reply => {},
             else => {
                 if (!wire.writeFrameHandle(crash.rpc_out, .reply_err, hdr.req_id, "unsupported_frame_type")) return;
             },

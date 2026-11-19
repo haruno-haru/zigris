@@ -1,21 +1,33 @@
 defmodule Zigris.Worker do
   @moduledoc """
-  Zero-parser macro generating strongly-typed Elixir functions and `@spec`s
-  directly from a compiled Zig worker's SHA-256-verified Manifest.
+  Zero-parser macro generating strongly-typed Elixir functions, OTP `child_spec/1`,
+  and `@spec`s directly from a compiled Zig worker's SHA-256-verified Manifest.
 
-  Generated functions seamlessly accept either a single `Zigris.Session` pid/name
-  or a supervised `Zigris.Pool` handle returned by `start_pool/1`.
+  Supports both external `.zig` files (`zig: "vision.zig"`) and inline `~Z\"\"\"...\"\"\"`
+  blocks (written by content hash to cache and compiled through the exact same
+  Zig comptime reflection pipeline with zero syntax parsing).
+
+  Generated functions work seamlessly in three ways:
+  - **Zero-PID default calls** (`MyWorker.add(1, 2)`): dispatches to the module's
+    OTP-supervised pool (`children = [MyWorker]`), or lazily starts a supervised
+    pool on first call in IEx/Livebook/scripts. Calls passing a `%Zigris.Handle{}`
+    automatically route to the owning worker PID (transparent handle affinity).
+  - **Explicit pool calls** (`MyWorker.add(pool, 1, 2)`).
+  - **Isolated session calls** (`MyWorker.add(session, 1, 2)`).
   """
 
-  alias Zigris.{Compiler, Policy, Pool, Session}
+  alias Zigris.{Compiler, Handle, Policy, Pool, Session, Wire}
 
   @reserved_names MapSet.new([
+                    "child_spec",
+                    "start_supervised",
                     "start_link",
                     "start_pool",
                     "stop",
                     "stats",
                     "describe",
                     "drop_handle",
+                    "sigil_Z",
                     "__manifest__",
                     "__zigris_build__",
                     "__zigris_profiles__"
@@ -23,14 +35,78 @@ defmodule Zigris.Worker do
 
   @valid_fn_ident ~r/^[a-z][a-z0-9_]*$/
 
+  @doc """
+  Inline Zig source block sigil (zero syntax parsing; compiled identically to `.zig` files).
+  """
+  defmacro sigil_Z({:<<>>, _, [code]}, _modifiers) when is_binary(code) do
+    quote do
+      @zigris_inline_blocks unquote(code)
+    end
+  end
+
+  defmacro sigil_Z(_, _) do
+    raise CompileError,
+      description:
+        "Zigris ~Z sigil requires a literal Zig source string without Elixir \#{...} interpolation."
+  end
+
   @doc false
   def dispatch_call({:zigris_pool, _, _, _, _} = pool, fn_name, args, opts) do
     Pool.call(pool, fn_name, args, opts)
   end
 
   def dispatch_call(worker, fn_name, args, opts) do
-    Session.call(worker, fn_name, args, opts)
+    case is_atom(worker) and Pool.whereis(worker) do
+      {:ok, pool_ref} -> Pool.call(pool_ref, fn_name, args, opts)
+      _ -> Session.call(worker, fn_name, args, opts)
+    end
   end
+
+  @doc false
+  def dispatch_zero_arg(mod, opts_fun, fn_name, target_or_opts) do
+    if Keyword.keyword?(target_or_opts) do
+      Pool.call_default(mod, opts_fun, fn_name, [], target_or_opts)
+    else
+      dispatch_call(target_or_opts, fn_name, [], [])
+    end
+  end
+
+  @doc false
+  def dispatch_ambiguous(mod, opts_fun, fn_name, [first | rest] = all_args) do
+    last = List.last(rest)
+
+    cond do
+      explicit_target?(first) ->
+        dispatch_call(first, fn_name, rest, [])
+
+      Keyword.keyword?(last) ->
+        wire_args = Enum.slice(all_args, 0, length(all_args) - 1)
+        Pool.call_default(mod, opts_fun, fn_name, wire_args, last)
+
+      true ->
+        dispatch_call(first, fn_name, rest, [])
+    end
+  end
+
+  @doc false
+  def unwrap_bang!({:ok, value}, _fn_name), do: value
+
+  def unwrap_bang!({:error, %Zigris.Crash{} = crash}, _fn_name),
+    do: raise(Zigris.CrashError, crash)
+
+  def unwrap_bang!({:error, reason}, fn_name),
+    do: raise(Zigris.CallError, reason: reason, function: fn_name)
+
+  defp explicit_target?(x) when is_pid(x), do: true
+  defp explicit_target?({:zigris_pool, _, _, _, _}), do: true
+  defp explicit_target?({:via, _, _}), do: true
+  defp explicit_target?({:global, _}), do: true
+
+  defp explicit_target?(x) when is_atom(x) and not is_nil(x) and not is_boolean(x) do
+    match?({:ok, _}, Pool.whereis(x)) or GenServer.whereis(x) != nil
+  end
+
+  defp explicit_target?(_), do: false
 
   @doc false
   def validate_exported_fn_name!(name, file, line) do
@@ -55,124 +131,206 @@ defmodule Zigris.Worker do
   end
 
   @doc false
-  def type_to_spec_ast("void"), do: :ok
-  def type_to_spec_ast("bool"), do: quote(do: boolean())
-  def type_to_spec_ast("u8"), do: quote(do: non_neg_integer())
-  def type_to_spec_ast("u16"), do: quote(do: non_neg_integer())
-  def type_to_spec_ast("u32"), do: quote(do: non_neg_integer())
-  def type_to_spec_ast("u64"), do: quote(do: non_neg_integer())
-  def type_to_spec_ast("i8"), do: quote(do: integer())
-  def type_to_spec_ast("i16"), do: quote(do: integer())
-  def type_to_spec_ast("i32"), do: quote(do: integer())
-  def type_to_spec_ast("i64"), do: quote(do: integer())
-  def type_to_spec_ast("f32"), do: quote(do: float() | :nan | :infinity | :neg_infinity)
-  def type_to_spec_ast("f64"), do: quote(do: float() | :nan | :infinity | :neg_infinity)
-  def type_to_spec_ast("bytes"), do: quote(do: binary())
-  def type_to_spec_ast("shm_slice"), do: quote(do: Zigris.ShmBuf.t() | binary())
-  def type_to_spec_ast("shm_out"), do: quote(do: binary())
-  def type_to_spec_ast("dmabuf_fd"), do: quote(do: Zigris.DmaBuf.t())
-  def type_to_spec_ast(%{"handle" => _}), do: quote(do: Zigris.Handle.t())
+  def type_to_spec_ast(type, struct_map \\ %{})
+  def type_to_spec_ast("void", _), do: :ok
+  def type_to_spec_ast("bool", _), do: quote(do: boolean())
+  def type_to_spec_ast("u8", _), do: quote(do: non_neg_integer())
+  def type_to_spec_ast("u16", _), do: quote(do: non_neg_integer())
+  def type_to_spec_ast("u32", _), do: quote(do: non_neg_integer())
+  def type_to_spec_ast("u64", _), do: quote(do: non_neg_integer())
+  def type_to_spec_ast("i8", _), do: quote(do: integer())
+  def type_to_spec_ast("i16", _), do: quote(do: integer())
+  def type_to_spec_ast("i32", _), do: quote(do: integer())
+  def type_to_spec_ast("i64", _), do: quote(do: integer())
+  def type_to_spec_ast("f32", _), do: quote(do: float() | :nan | :infinity | :neg_infinity)
+  def type_to_spec_ast("f64", _), do: quote(do: float() | :nan | :infinity | :neg_infinity)
+  def type_to_spec_ast("bytes", _), do: quote(do: binary() | Zigris.ShmBuf.t())
+  def type_to_spec_ast("shm_slice", _), do: quote(do: Zigris.ShmBuf.t() | binary())
+  def type_to_spec_ast("shm_out", _), do: quote(do: binary())
+  def type_to_spec_ast("dmabuf_fd", _), do: quote(do: Zigris.DmaBuf.t())
+  def type_to_spec_ast(%{"handle" => _}, _), do: quote(do: Zigris.Handle.t())
 
-  def type_to_spec_ast(%{"optional" => inner}) do
-    inner_ast = type_to_spec_ast(inner)
+  def type_to_spec_ast(%{"optional" => inner}, sm) do
+    inner_ast = type_to_spec_ast(inner, sm)
     quote(do: unquote(inner_ast) | nil)
   end
 
-  def type_to_spec_ast(%{"list" => inner}) do
-    inner_ast = type_to_spec_ast(inner)
+  def type_to_spec_ast(%{"list" => inner}, sm) do
+    inner_ast = type_to_spec_ast(inner, sm)
     quote(do: [unquote(inner_ast)])
   end
 
-  def type_to_spec_ast(%{"enum" => variants}) when is_list(variants) do
+  def type_to_spec_ast(%{"enum" => variants}, _) when is_list(variants) do
     variants
     |> Enum.map(&String.to_atom/1)
     |> Enum.reduce(fn a, acc -> quote(do: unquote(acc) | unquote(a)) end)
   end
 
-  def type_to_spec_ast(%{"struct" => _}), do: quote(do: map())
-  def type_to_spec_ast(_), do: quote(do: term())
+  def type_to_spec_ast(%{"struct" => %{"name" => sname}}, sm) do
+    case Map.get(sm, sname) do
+      nil -> quote(do: map())
+      mod -> quote(do: %unquote(mod){} | map())
+    end
+  end
+
+  def type_to_spec_ast(%{"struct" => _}, _), do: quote(do: map())
+  def type_to_spec_ast(_, _), do: quote(do: term())
+
+  @doc false
+  def write_inline_zig!(module, blocks, opts) do
+    code = Enum.join(blocks, "\n\n") <> "\n"
+    hash = :crypto.hash(:sha256, code) |> Base.encode16(case: :lower) |> binary_part(0, 16)
+
+    mod_slug =
+      module
+      |> Module.split()
+      |> Enum.map_join("_", &Macro.underscore/1)
+      |> String.replace(~r/[^a-z0-9_]/, "_")
+
+    inline_dir = Path.join([Zigris.cache_dir(opts), "inline"])
+    File.mkdir_p!(inline_dir)
+    path = Path.join(inline_dir, "#{mod_slug}_#{hash}.zig")
+
+    unless File.regular?(path) and File.read(path) == {:ok, code} do
+      nonce = Base.encode16(:crypto.strong_rand_bytes(6), case: :lower)
+      tmp = "#{path}.tmp.#{nonce}"
+      File.write!(tmp, code)
+      File.rename!(tmp, path)
+    end
+
+    path
+  end
 
   defmacro __using__(opts) do
-    quote bind_quoted: [opts: opts] do
-      zig_rel = Keyword.fetch!(opts, :zig)
-      zig_abs = Path.expand(zig_rel, Path.dirname(__ENV__.file))
+    quote do
+      import Zigris.Worker, only: [sigil_Z: 2]
+      Module.register_attribute(__MODULE__, :zigris_inline_blocks, accumulate: true)
+      @zigris_opts unquote(opts)
+      @zigris_source_file __ENV__.file
+      @zigris_source_line __ENV__.line
+      @before_compile Zigris.Worker
+    end
+  end
 
-      zig_path =
-        if File.regular?(zig_abs) do
-          zig_abs
-        else
-          Path.expand(zig_rel)
-        end
+  defmacro __before_compile__(env) do
+    opts = Module.get_attribute(env.module, :zigris_opts) || []
+    inline_blocks = Module.get_attribute(env.module, :zigris_inline_blocks) |> Enum.reverse()
+    src_file = Module.get_attribute(env.module, :zigris_source_file) || env.file
+    src_line = Module.get_attribute(env.module, :zigris_source_line) || env.line
 
-      @external_resource zig_path
+    {zig_path, external_resources} =
+      case {Keyword.get(opts, :zig), inline_blocks} do
+        {nil, []} ->
+          raise CompileError,
+            file: src_file,
+            line: src_line,
+            description:
+              "`use Zigris.Worker` requires either `zig: \"path/to/file.zig\"` or an inline `~Z\"\"\"...\"\"\"` block."
 
-      for wf <- Keyword.get(opts, :watch_files, []) do
-        @external_resource Path.expand(wf, Path.dirname(zig_path))
+        {zig_rel, [_ | _]} when is_binary(zig_rel) ->
+          raise CompileError,
+            file: src_file,
+            line: src_line,
+            description:
+              "Specify either `zig: \"#{zig_rel}\"` or inline `~Z\"\"\"...\"\"\"`, not both."
+
+        {zig_rel, []} when is_binary(zig_rel) ->
+          zig_abs = Path.expand(zig_rel, Path.dirname(src_file))
+          path = if File.regular?(zig_abs), do: zig_abs, else: Path.expand(zig_rel)
+
+          watched =
+            Enum.map(Keyword.get(opts, :watch_files, []), &Path.expand(&1, Path.dirname(path)))
+
+          {path, [path | watched]}
+
+        {nil, blocks} ->
+          path = Zigris.Worker.write_inline_zig!(env.module, blocks, opts)
+          {path, []}
       end
 
-      host_policy =
-        case Policy.normalize(Keyword.get(opts, :policy, :pure)) do
-          {:ok, p} ->
-            p
-
-          {:error, reason} ->
-            raise CompileError,
-              file: __ENV__.file,
-              line: __ENV__.line,
-              description: "Invalid Zigris policy: #{inspect(reason)}"
-        end
-
-      build =
-        case Compiler.compile(
-               zig_path,
-               Keyword.take(opts, [
-                 :optimize,
-                 :zig_version,
-                 :cache_dir,
-                 :target,
-                 :cpu,
-                 :profile,
-                 :watch_files
-               ])
-             ) do
-          {:ok, b} ->
-            b
-
-          {:error, {:zig_compile_failed, code, stderr}} ->
-            raise CompileError,
-              file: __ENV__.file,
-              line: __ENV__.line,
-              description: "Zig compilation failed (exit #{code}) for #{zig_path}:\n#{stderr}"
-
-          {:error, reason} ->
-            raise CompileError,
-              file: __ENV__.file,
-              line: __ENV__.line,
-              description: "Zigris build failed for #{zig_path}: #{inspect(reason)}"
-        end
-
-      case Policy.check_allowed(host_policy, build.manifest.policy) do
-        :ok ->
-          :ok
-
-        {:error, {:policy_denied, detail}} ->
-          raise CompileError,
-            file: __ENV__.file,
-            line: __ENV__.line,
-            description: Policy.format_denial(detail)
+    host_policy =
+      case Policy.normalize(Keyword.get(opts, :policy, :pure)) do
+        {:ok, p} ->
+          p
 
         {:error, reason} ->
           raise CompileError,
-            file: __ENV__.file,
-            line: __ENV__.line,
-            description: "Zigris policy check failed: #{inspect(reason)}"
+            file: src_file,
+            line: src_line,
+            description: "Invalid Zigris policy: #{inspect(reason)}"
       end
 
-      @zigris_build build
-      @zigris_host_policy host_policy
-      @zigris_limits Keyword.get(opts, :limits, [])
-      @zigris_profiles Keyword.get(opts, :profiles, [])
-      @zigris_zig_path zig_path
+    compile_opts =
+      Keyword.take(opts, [
+        :optimize,
+        :zig_version,
+        :cache_dir,
+        :target,
+        :cpu,
+        :profile,
+        :watch_files
+      ])
+
+    build =
+      case Compiler.compile(zig_path, compile_opts) do
+        {:ok, b} ->
+          b
+
+        {:error, {:zig_compile_failed, code, stderr}} ->
+          raise CompileError,
+            file: src_file,
+            line: src_line,
+            description: "Zig compilation failed (exit #{code}) for #{zig_path}:\n#{stderr}"
+
+        {:error, reason} ->
+          raise CompileError,
+            file: src_file,
+            line: src_line,
+            description: "Zigris build failed for #{zig_path}: #{inspect(reason)}"
+      end
+
+    case Policy.check_allowed(host_policy, build.manifest.policy) do
+      :ok ->
+        :ok
+
+      {:error, {:policy_denied, detail}} ->
+        raise CompileError,
+          file: src_file,
+          line: src_line,
+          description: Policy.format_denial(detail)
+    end
+
+    struct_map = Wire.normalize_struct_map(Keyword.get(opts, :structs))
+    default_pool_size = Keyword.get(opts, :pool_size)
+
+    default_pool_base_opts =
+      if is_integer(default_pool_size) and default_pool_size > 0,
+        do: [size: default_pool_size],
+        else: []
+
+    fn_defs =
+      for func <- build.manifest.functions do
+        Zigris.Worker.validate_exported_fn_name!(func["name"], src_file, src_line)
+        generate_fn_ast(env.module, func, struct_map)
+      end
+
+    ext_res_asts =
+      for path <- external_resources do
+        quote do
+          @external_resource unquote(path)
+        end
+      end
+
+    quote do
+      unquote_splicing(ext_res_asts)
+
+      @zigris_build unquote(Macro.escape(build))
+      @zigris_host_policy unquote(Macro.escape(host_policy))
+      @zigris_limits unquote(Macro.escape(Keyword.get(opts, :limits, [])))
+      @zigris_profiles unquote(Macro.escape(Keyword.get(opts, :profiles, [])))
+      @zigris_structs unquote(Macro.escape(struct_map))
+      @zigris_default_pool_base_opts unquote(Macro.escape(default_pool_base_opts))
+      @zigris_zig_path unquote(zig_path)
 
       @spec __manifest__() :: Zigris.Manifest.t()
       def __manifest__, do: @zigris_build.manifest
@@ -183,26 +341,61 @@ defmodule Zigris.Worker do
       @spec __zigris_profiles__() :: [atom()]
       def __zigris_profiles__, do: @zigris_profiles
 
+      @doc """
+      OTP supervision child specification. Add `#{inspect(__MODULE__)}` (or
+      `{#{inspect(__MODULE__)}, size: 4}`) directly to your `Application` children
+      to enable zero-PID calls (`#{inspect(__MODULE__)}.my_fn(...)`).
+      """
+      @spec child_spec(keyword()) :: Supervisor.child_spec()
+      def child_spec(start_opts \\ []) do
+        %{
+          id: Keyword.get(start_opts, :name, __MODULE__),
+          start: {__MODULE__, :start_supervised, [start_opts]},
+          type: :supervisor
+        }
+      end
+
+      @spec start_supervised(keyword()) :: Supervisor.on_start()
+      def start_supervised(pool_opts \\ []) do
+        safe_opts =
+          pool_opts
+          |> Keyword.take([:name, :size, :limits, :callbacks, :structs])
+          |> Keyword.put_new(:name, __MODULE__)
+
+        Zigris.Pool.start_supervised(build_runtime_opts(safe_opts))
+      end
+
       @spec start_link(keyword()) :: GenServer.on_start()
       def start_link(start_opts \\ []) do
-        safe_opts = Keyword.take(start_opts, [:name, :limits, :callbacks])
+        safe_opts = Keyword.take(start_opts, [:name, :limits, :callbacks, :structs])
         Zigris.Session.start_link(build_runtime_opts(safe_opts))
       end
 
       @spec start_pool(keyword()) :: {:ok, Zigris.Pool.pool_ref()} | {:error, term()}
       def start_pool(pool_opts \\ []) do
-        safe_opts = Keyword.take(pool_opts, [:name, :size, :limits, :callbacks])
+        safe_opts = Keyword.take(pool_opts, [:name, :size, :limits, :callbacks, :structs])
         Zigris.Pool.start_link(build_runtime_opts(safe_opts))
       end
 
+      defp default_pool_opts do
+        build_runtime_opts(@zigris_default_pool_base_opts)
+      end
+
       defp build_runtime_opts(safe_opts) do
+        merged_structs =
+          Map.merge(
+            @zigris_structs,
+            Zigris.Wire.normalize_struct_map(Keyword.get(safe_opts, :structs))
+          )
+
         base = [
           binary_path: @zigris_build.binary_path,
           expected_sha256: @zigris_build.binary_sha256,
           manifest: @zigris_build.manifest,
           policy: @zigris_host_policy,
           limits: Keyword.merge(@zigris_limits, Keyword.get(safe_opts, :limits, [])),
-          callbacks: Keyword.get(safe_opts, :callbacks, %{})
+          callbacks: Keyword.get(safe_opts, :callbacks, %{}),
+          structs: merged_structs
         ]
 
         base
@@ -220,40 +413,149 @@ defmodule Zigris.Worker do
         end)
       end
 
+      @spec stop() :: :ok
+      def stop, do: Zigris.Pool.stop(__MODULE__)
+
       @spec stop(GenServer.server() | Zigris.Pool.pool_ref()) :: :ok
       def stop({:zigris_pool, _, _, _, _} = pool), do: Zigris.Pool.stop(pool)
+
+      def stop(name) when is_atom(name) do
+        case Zigris.Pool.whereis(name) do
+          {:ok, _} -> Zigris.Pool.stop(name)
+          :error -> Zigris.Session.stop(name)
+        end
+      end
+
       def stop(worker), do: Zigris.Session.stop(worker)
+
+      @spec stats() :: {:ok, map()} | {:error, term()}
+      def stats, do: Zigris.Pool.stats_default(__MODULE__, &default_pool_opts/0)
 
       @spec stats(GenServer.server() | Zigris.Pool.pool_ref()) :: {:ok, map()} | {:error, term()}
       def stats({:zigris_pool, _, _, _, _} = pool), do: Zigris.Pool.stats(pool)
       def stats(worker), do: Zigris.Session.stats(worker)
 
+      @spec describe() :: {:ok, Zigris.Manifest.t()}
+      def describe, do: {:ok, @zigris_build.manifest}
+
       @spec describe(GenServer.server()) :: {:ok, Zigris.Manifest.t()} | {:error, term()}
       def describe(worker), do: Zigris.Session.describe(worker)
 
-      @spec drop_handle(GenServer.server(), Zigris.Handle.t()) :: :ok | {:error, term()}
+      @spec drop_handle(Handle.t()) :: :ok | {:error, term()}
+      def drop_handle(%Handle{} = handle), do: Zigris.Session.drop_handle(handle)
+
+      @spec drop_handle(GenServer.server(), Handle.t()) :: :ok | {:error, term()}
       def drop_handle(worker, handle), do: Zigris.Session.drop_handle(worker, handle)
 
-      for func <- @zigris_build.manifest.functions do
-        Zigris.Worker.validate_exported_fn_name!(func["name"], __ENV__.file, __ENV__.line)
-        fn_name = String.to_atom(func["name"])
-        bang_name = String.to_atom(func["name"] <> "!")
-        arg_count = length(func["args"])
-        arg_vars = Macro.generate_arguments(arg_count, __MODULE__)
-        arg_specs = Enum.map(func["args"], &Zigris.Worker.type_to_spec_ast(&1["type"]))
-        ret_spec = Zigris.Worker.type_to_spec_ast(func["return"])
+      unquote_splicing(fn_defs)
+    end
+  end
 
+  defp generate_fn_ast(mod, func, struct_map) do
+    fn_str = func["name"]
+    fn_name = String.to_atom(fn_str)
+    bang_name = String.to_atom(fn_str <> "!")
+    arg_count = length(func["args"])
+    arg_vars = Macro.generate_arguments(arg_count, mod)
+    arg_specs = Enum.map(func["args"], &Zigris.Worker.type_to_spec_ast(&1["type"], struct_map))
+    ret_spec = Zigris.Worker.type_to_spec_ast(func["return"], struct_map)
+
+    if arg_count == 0 do
+      quote do
+        @spec unquote(fn_name)() :: {:ok, unquote(ret_spec)} | {:error, term()}
+        def unquote(fn_name)() do
+          Zigris.Pool.call_default(__MODULE__, &default_pool_opts/0, unquote(fn_str), [], [])
+        end
+
+        @spec unquote(fn_name)(GenServer.server() | Zigris.Pool.pool_ref() | keyword()) ::
+                {:ok, unquote(ret_spec)} | {:error, term()}
+        def unquote(fn_name)(target_or_opts) do
+          Zigris.Worker.dispatch_zero_arg(
+            __MODULE__,
+            &default_pool_opts/0,
+            unquote(fn_str),
+            target_or_opts
+          )
+        end
+
+        @spec unquote(fn_name)(GenServer.server() | Zigris.Pool.pool_ref(), keyword()) ::
+                {:ok, unquote(ret_spec)} | {:error, term()}
+        def unquote(fn_name)(target, call_opts) when is_list(call_opts) do
+          Zigris.Worker.dispatch_call(target, unquote(fn_str), [], call_opts)
+        end
+
+        @spec unquote(bang_name)() :: unquote(ret_spec)
+        def unquote(bang_name)() do
+          Zigris.Worker.unwrap_bang!(unquote(fn_name)(), unquote(fn_str))
+        end
+
+        @spec unquote(bang_name)(GenServer.server() | Zigris.Pool.pool_ref() | keyword()) ::
+                unquote(ret_spec)
+        def unquote(bang_name)(target_or_opts) do
+          Zigris.Worker.unwrap_bang!(unquote(fn_name)(target_or_opts), unquote(fn_str))
+        end
+
+        @spec unquote(bang_name)(GenServer.server() | Zigris.Pool.pool_ref(), keyword()) ::
+                unquote(ret_spec)
+        def unquote(bang_name)(target, call_opts) when is_list(call_opts) do
+          Zigris.Worker.unwrap_bang!(unquote(fn_name)(target, call_opts), unquote(fn_str))
+        end
+      end
+    else
+      ambig_vars = Macro.generate_arguments(arg_count + 1, mod)
+
+      quote do
+        # Arity N: zero-PID call via supervised default pool (or handle-affinity worker)
+        @spec unquote(fn_name)(unquote_splicing(arg_specs)) ::
+                {:ok, unquote(ret_spec)} | {:error, term()}
+        def unquote(fn_name)(unquote_splicing(arg_vars)) do
+          Zigris.Pool.call_default(
+            __MODULE__,
+            &default_pool_opts/0,
+            unquote(fn_str),
+            [unquote_splicing(arg_vars)],
+            []
+          )
+        end
+
+        # Arity N + 1: either `(target, args...)` or `(args..., call_opts)`
+        def unquote(fn_name)(unquote_splicing(ambig_vars)) do
+          Zigris.Worker.dispatch_ambiguous(
+            __MODULE__,
+            &default_pool_opts/0,
+            unquote(fn_str),
+            [unquote_splicing(ambig_vars)]
+          )
+        end
+
+        # Arity N + 2: explicit `(target, args..., call_opts)`
         @spec unquote(fn_name)(
                 GenServer.server() | Zigris.Pool.pool_ref(),
                 unquote_splicing(arg_specs),
                 keyword()
               ) :: {:ok, unquote(ret_spec)} | {:error, term()}
-        def unquote(fn_name)(target, unquote_splicing(arg_vars), call_opts \\ []) do
+        def unquote(fn_name)(target, unquote_splicing(arg_vars), call_opts)
+            when is_list(call_opts) do
           Zigris.Worker.dispatch_call(
             target,
-            unquote(func["name"]),
+            unquote(fn_str),
             [unquote_splicing(arg_vars)],
             call_opts
+          )
+        end
+
+        @spec unquote(bang_name)(unquote_splicing(arg_specs)) :: unquote(ret_spec)
+        def unquote(bang_name)(unquote_splicing(arg_vars)) do
+          Zigris.Worker.unwrap_bang!(
+            unquote(fn_name)(unquote_splicing(arg_vars)),
+            unquote(fn_str)
+          )
+        end
+
+        def unquote(bang_name)(unquote_splicing(ambig_vars)) do
+          Zigris.Worker.unwrap_bang!(
+            unquote(fn_name)(unquote_splicing(ambig_vars)),
+            unquote(fn_str)
           )
         end
 
@@ -262,22 +564,12 @@ defmodule Zigris.Worker do
                 unquote_splicing(arg_specs),
                 keyword()
               ) :: unquote(ret_spec)
-        def unquote(bang_name)(target, unquote_splicing(arg_vars), call_opts \\ []) do
-          case Zigris.Worker.dispatch_call(
-                 target,
-                 unquote(func["name"]),
-                 [unquote_splicing(arg_vars)],
-                 call_opts
-               ) do
-            {:ok, value} ->
-              value
-
-            {:error, %Zigris.Crash{} = crash} ->
-              raise Zigris.CrashError, crash
-
-            {:error, reason} ->
-              raise Zigris.CallError, reason: reason, function: unquote(func["name"])
-          end
+        def unquote(bang_name)(target, unquote_splicing(arg_vars), call_opts)
+            when is_list(call_opts) do
+          Zigris.Worker.unwrap_bang!(
+            unquote(fn_name)(target, unquote_splicing(arg_vars), call_opts),
+            unquote(fn_str)
+          )
         end
       end
     end

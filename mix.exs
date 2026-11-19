@@ -22,6 +22,7 @@ defmodule Zigris.MixProject do
 
   def application do
     [
+      mod: {Zigris.Application, []},
       extra_applications: [:logger, :crypto]
     ]
   end
@@ -39,6 +40,7 @@ defmodule Zigris.MixProject do
       name: to_string(@app),
       files: ~w(
         lib
+        c_src
         priv/zig_sdk
         .formatter.exs
         mix.exs

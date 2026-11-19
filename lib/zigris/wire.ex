@@ -2,10 +2,11 @@ defmodule Zigris.Wire do
   @moduledoc """
   Zigris wire protocol v1 framing and schema-driven little-endian binary codec.
 
-  Supports fixed-width scalars, structs, enums, optionals, slices (with specialized
-  numeric fast paths), opaque handles, two-phase deferred zero-copy shared-memory
-  buffers (`Zigris.ShmBuf`), Linux `DMA-BUF` descriptors (`Zigris.DmaBuf`),
-  streaming events, and synchronous reverse callbacks.
+  Supports fixed-width scalars, structs (with optional Elixir struct hydration),
+  enums, optionals, slices (with specialized numeric fast paths), opaque handles,
+  transparent auto-threshold zero-copy for `[]const u8`/`[]u8` (`>= 64 KiB`),
+  explicit `Zigris.ShmBuf` / `Zigris.DmaBuf` descriptors, streaming events, and
+  synchronous reverse callbacks.
   """
 
   alias Zigris.{DmaBuf, Handle, ShmBuf, ShmNif}
@@ -13,7 +14,9 @@ defmodule Zigris.Wire do
   @magic "ZR"
   @header_size 12
   @max_frame_bytes 64 * 1024 * 1024
+  @max_shm_bytes 512 * 1024 * 1024
   @max_slice_elements 16 * 1024 * 1024
+  @auto_shm_threshold 65_536
   @f32_max 3.4028234663852886e38
 
   @frame_hello 0x01
@@ -44,6 +47,7 @@ defmodule Zigris.Wire do
   def frame_cancel, do: @frame_cancel
   def frame_crash, do: @frame_crash
   def max_frame_bytes, do: @max_frame_bytes
+  def auto_shm_threshold, do: @auto_shm_threshold
 
   @spec encode_frame(non_neg_integer(), non_neg_integer(), iodata(), non_neg_integer()) ::
           {:ok, iodata()} | {:error, :frame_too_large}
@@ -120,10 +124,38 @@ defmodule Zigris.Wire do
     end
   end
 
-  @spec compile_fn_spec(map()) :: map()
-  def compile_fn_spec(%{"id" => id, "name" => name, "args" => args, "return" => ret} = f) do
-    compiled_args = Enum.map(args, fn %{"type" => t} -> compile_type(t) end)
-    compiled_ret = compile_type(ret)
+  @doc """
+  Normalizes a `structs:` option (`[MyApp.FrameMeta]` or `[FrameMeta: MyApp.FrameMeta]`
+  or `%{"FrameMeta" => MyApp.FrameMeta}`) into a `%{zig_struct_name => elixir_module}` map.
+  """
+  @spec normalize_struct_map(list() | map() | nil) :: map()
+  def normalize_struct_map(nil), do: %{}
+
+  def normalize_struct_map(map) when is_map(map) do
+    Map.new(map, fn {k, v} -> {to_string(k), v} end)
+  end
+
+  def normalize_struct_map(list) when is_list(list) do
+    Enum.reduce(list, %{}, fn
+      {zig_name, mod}, acc when is_atom(mod) ->
+        Map.put(acc, to_string(zig_name), mod)
+
+      mod, acc when is_atom(mod) ->
+        short = mod |> Module.split() |> List.last()
+        Map.put(acc, short, mod)
+
+      _, acc ->
+        acc
+    end)
+  end
+
+  @spec compile_fn_spec(map(), map()) :: map()
+  def compile_fn_spec(
+        %{"id" => id, "name" => name, "args" => args, "return" => ret} = f,
+        struct_map \\ %{}
+      ) do
+    compiled_args = Enum.map(args, fn %{"type" => t} -> compile_type(t, struct_map) end)
+    compiled_ret = compile_type(ret, struct_map)
 
     declared_errors =
       f
@@ -146,32 +178,33 @@ defmodule Zigris.Wire do
     }
   end
 
-  @spec compile_type(term()) :: term()
-  def compile_type("void"), do: :void
-  def compile_type("bool"), do: :bool
-  def compile_type("u8"), do: :u8
-  def compile_type("u16"), do: :u16
-  def compile_type("u32"), do: :u32
-  def compile_type("u64"), do: :u64
-  def compile_type("i8"), do: :i8
-  def compile_type("i16"), do: :i16
-  def compile_type("i32"), do: :i32
-  def compile_type("i64"), do: :i64
-  def compile_type("f32"), do: :f32
-  def compile_type("f64"), do: :f64
-  def compile_type("bytes"), do: :bytes
-  def compile_type("shm_slice"), do: :shm_slice
-  def compile_type("shm_out"), do: :shm_out
-  def compile_type("dmabuf_fd"), do: :dmabuf_fd
-  def compile_type(%{"handle" => name}) when is_binary(name), do: {:handle, name}
-  def compile_type(%{"optional" => inner}), do: {:optional, compile_type(inner)}
+  @spec compile_type(term(), map()) :: term()
+  def compile_type(type, struct_map \\ %{})
+  def compile_type("void", _), do: :void
+  def compile_type("bool", _), do: :bool
+  def compile_type("u8", _), do: :u8
+  def compile_type("u16", _), do: :u16
+  def compile_type("u32", _), do: :u32
+  def compile_type("u64", _), do: :u64
+  def compile_type("i8", _), do: :i8
+  def compile_type("i16", _), do: :i16
+  def compile_type("i32", _), do: :i32
+  def compile_type("i64", _), do: :i64
+  def compile_type("f32", _), do: :f32
+  def compile_type("f64", _), do: :f64
+  def compile_type("bytes", _), do: :bytes
+  def compile_type("shm_slice", _), do: :shm_slice
+  def compile_type("shm_out", _), do: :shm_out
+  def compile_type("dmabuf_fd", _), do: :dmabuf_fd
+  def compile_type(%{"handle" => name}, _) when is_binary(name), do: {:handle, name}
+  def compile_type(%{"optional" => inner}, sm), do: {:optional, compile_type(inner, sm)}
 
-  def compile_type(%{"list" => inner}) do
-    ct = compile_type(inner)
+  def compile_type(%{"list" => inner}, sm) do
+    ct = compile_type(inner, sm)
     {:list, ct, min_wire_bytes(ct)}
   end
 
-  def compile_type(%{"enum" => variants}) when is_list(variants) do
+  def compile_type(%{"enum" => variants}, _) when is_list(variants) do
     atoms = Enum.map(variants, &String.to_atom/1)
 
     by_name =
@@ -184,13 +217,14 @@ defmodule Zigris.Wire do
     {:enum, List.to_tuple(atoms), by_name, variants}
   end
 
-  def compile_type(%{"struct" => %{"fields" => fields}}) when is_list(fields) do
+  def compile_type(%{"struct" => %{"fields" => fields} = smap}, sm) when is_list(fields) do
     compiled_fields =
       Enum.map(fields, fn %{"name" => fname, "type" => ftype} ->
-        {String.to_atom(fname), fname, compile_type(ftype)}
+        {String.to_atom(fname), fname, compile_type(ftype, sm)}
       end)
 
-    {:struct, compiled_fields}
+    struct_mod = Map.get(sm, Map.get(smap, "name"))
+    {:struct, compiled_fields, struct_mod}
   end
 
   @spec min_wire_bytes(term()) :: non_neg_integer()
@@ -206,7 +240,7 @@ defmodule Zigris.Wire do
   def min_wire_bytes(:u64), do: 8
   def min_wire_bytes(:i64), do: 8
   def min_wire_bytes(:f64), do: 8
-  def min_wire_bytes(:bytes), do: 4
+  def min_wire_bytes(:bytes), do: 5
   def min_wire_bytes(:shm_slice), do: 16
   def min_wire_bytes(:shm_out), do: 5
   def min_wire_bytes(:dmabuf_fd), do: 8
@@ -215,7 +249,7 @@ defmodule Zigris.Wire do
   def min_wire_bytes({:list, _, _}), do: 4
   def min_wire_bytes({:enum, _, _, _}), do: 4
 
-  def min_wire_bytes({:struct, fields}) do
+  def min_wire_bytes({:struct, fields, _mod}) do
     Enum.reduce(fields, 0, fn {_a, _s, ft}, acc -> acc + min_wire_bytes(ft) end)
   end
 
@@ -223,17 +257,17 @@ defmodule Zigris.Wire do
   defp type_has_handles?({:optional, inner}), do: type_has_handles?(inner)
   defp type_has_handles?({:list, inner, _}), do: type_has_handles?(inner)
 
-  defp type_has_handles?({:struct, fields}) do
+  defp type_has_handles?({:struct, fields, _mod}) do
     Enum.any?(fields, fn {_a, _s, ft} -> type_has_handles?(ft) end)
   end
 
   defp type_has_handles?(_), do: false
 
-  defp type_uses_shm?(t) when t in [:shm_slice, :shm_out, :dmabuf_fd], do: true
+  defp type_uses_shm?(t) when t in [:bytes, :shm_slice, :shm_out, :dmabuf_fd], do: true
   defp type_uses_shm?({:optional, inner}), do: type_uses_shm?(inner)
   defp type_uses_shm?({:list, inner, _}), do: type_uses_shm?(inner)
 
-  defp type_uses_shm?({:struct, fields}) do
+  defp type_uses_shm?({:struct, fields, _mod}) do
     Enum.any?(fields, fn {_a, _s, ft} -> type_uses_shm?(ft) end)
   end
 
@@ -261,9 +295,6 @@ defmodule Zigris.Wire do
     {:error, {:arity_mismatch, expected: length(compiled_types), got: length(values)}}
   end
 
-  @doc """
-  Releases any temporary `ShmBuf` instances allocated during deferred encoding.
-  """
   @spec release_pending_fds([pending_fd()]) :: :ok
   def release_pending_fds(pending_fds) when is_list(pending_fds) do
     Enum.each(pending_fds, fn
@@ -272,16 +303,9 @@ defmodule Zigris.Wire do
     end)
   end
 
-  @doc """
-  Sends all validated pending sideband FDs in exact wire order.
-  Returns `:ok`, `{:error, reason, false}` if no FD was transmitted yet, or
-  `{:error, reason, true}` if at least one FD was already queued on the sideband
-  (meaning the sideband is now tainted and the session should respawn cleanly).
-  """
   @spec commit_pending_fds(reference() | nil, [pending_fd()]) ::
           :ok | {:error, term(), boolean()}
   def commit_pending_fds(_sb, []), do: :ok
-
   def commit_pending_fds(nil, [_ | _]), do: {:error, :shm_sideband_unavailable, false}
 
   def commit_pending_fds(sb, pending_fds) do
@@ -419,13 +443,38 @@ defmodule Zigris.Wire do
     end
   end
 
-  defp encode_value_acc(:bytes, v, _ctx, fds) when is_binary(v) do
-    len = byte_size(v)
+  # Reusable ShmBuf passed directly to a standard Zig `[]const u8` parameter (zero-copy!)
+  defp encode_value_acc(:bytes, %ShmBuf{resource: res, size: size}, %{sideband: sb}, fds)
+       when not is_nil(sb) do
+    tag = :erlang.unique_integer([:positive, :monotonic])
+    {:ok, <<1, tag::64-little, size::64-little>>, [{tag, res, nil} | fds]}
+  end
 
-    if len <= @max_frame_bytes do
-      {:ok, [<<len::32-little>>, v], fds}
-    else
-      {:error, :frame_too_large, fds}
+  # Plain Elixir binary passed to `[]const u8`:
+  # < 64 KiB -> inline fast path (mode 0); >= 64 KiB with sideband -> automatic zero-copy SHM (mode 1)
+  defp encode_value_acc(:bytes, v, ctx, fds) when is_binary(v) do
+    len = byte_size(v)
+    sb = Map.get(ctx, :sideband)
+
+    cond do
+      len >= @auto_shm_threshold and len <= @max_shm_bytes and not is_nil(sb) ->
+        case ShmBuf.from_binary(v) do
+          {:ok, %ShmBuf{resource: res, size: size} = tmp} ->
+            tag = :erlang.unique_integer([:positive, :monotonic])
+            {:ok, <<1, tag::64-little, size::64-little>>, [{tag, res, tmp} | fds]}
+
+          {:error, _} when len <= @max_frame_bytes ->
+            {:ok, [<<0, len::32-little>>, v], fds}
+
+          {:error, reason} ->
+            {:error, reason, fds}
+        end
+
+      len <= @max_frame_bytes ->
+        {:ok, [<<0, len::32-little>>, v], fds}
+
+      true ->
+        {:error, :frame_too_large, fds}
     end
   end
 
@@ -482,7 +531,6 @@ defmodule Zigris.Wire do
     end
   end
 
-  # Fast paths for homogeneous numeric lists (zero per-element tuple allocation)
   defp encode_value_acc({:list, :u8, _}, list, _ctx, fds) when is_list(list),
     do: encode_int_list(list, 0, 0xFF, :u8, 0, <<>>, fds)
 
@@ -528,7 +576,7 @@ defmodule Zigris.Wire do
     end
   end
 
-  defp encode_value_acc({:struct, fields}, val, ctx, fds) when is_map(val) do
+  defp encode_value_acc({:struct, fields, _mod}, val, ctx, fds) when is_map(val) do
     encode_struct_fields(fields, val, ctx, [], fds)
   end
 
@@ -634,9 +682,20 @@ defmodule Zigris.Wire do
     {:ok, decode_non_finite_f64(raw), rest}
   end
 
-  def decode_value(:bytes, <<len::32-little, rest::binary>>, _ctx) when byte_size(rest) >= len do
+  # Bytes mode 0: inline payload
+  def decode_value(:bytes, <<0, len::32-little, rest::binary>>, _ctx)
+      when byte_size(rest) >= len do
     <<data::binary-size(^len), tail::binary>> = rest
     {:ok, data, tail}
+  end
+
+  # Bytes mode 1: Linux auto-SHM kernel-sealed zero-copy memfd passed via SCM_RIGHTS
+  def decode_value(:bytes, <<1, tag::64-little, len::64-little, rest::binary>>, %{sideband: sb})
+      when not is_nil(sb) do
+    case ShmNif.sideband_recv_sealed_binary(sb, tag, len, 2_000) do
+      {:ok, zero_copy_bin} -> {:ok, zero_copy_bin, rest}
+      {:error, reason} -> {:error, {:shm_recv_failed, reason}}
+    end
   end
 
   # ShmOut mode 0: inline bytes (macOS / Windows / stdio-only)
@@ -673,7 +732,6 @@ defmodule Zigris.Wire do
     decode_value(inner, rest, ctx)
   end
 
-  # Specialized binary-comprehension fast paths for homogeneous numeric lists
   def decode_value({:list, num_type, elem_bytes}, <<count::32-little, rest::binary>>, _ctx)
       when num_type in [:u8, :u16, :u32, :u64, :i8, :i16, :i32, :i64] and
              count <= @max_slice_elements and
@@ -707,8 +765,19 @@ defmodule Zigris.Wire do
     {:ok, elem(tuple, idx), rest}
   end
 
-  def decode_value({:struct, fields}, bin, ctx) do
-    decode_struct_fields(fields, bin, ctx, %{})
+  def decode_value({:struct, fields, struct_mod}, bin, ctx) do
+    case decode_struct_fields(fields, bin, ctx, %{}) do
+      {:ok, map, rest} ->
+        val =
+          if is_atom(struct_mod) and not is_nil(struct_mod),
+            do: struct(struct_mod, map),
+            else: map
+
+        {:ok, val, rest}
+
+      {:error, _} = err ->
+        err
+    end
   end
 
   def decode_value(type, _bin, _ctx) do

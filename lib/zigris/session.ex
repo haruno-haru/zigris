@@ -194,6 +194,11 @@ defmodule Zigris.Session do
     end
   end
 
+  @spec drop_handle(Handle.t()) :: :ok | {:error, term()}
+  def drop_handle(%Handle{worker: worker} = handle) when is_pid(worker) do
+    drop_handle(worker, handle)
+  end
+
   @spec drop_handle(GenServer.server(), Handle.t()) :: :ok | {:error, term()}
   def drop_handle(server, %Handle{} = handle) do
     GenServer.call(server, {:drop_handle, handle}, @default_call_timeout + 1_000)
@@ -235,7 +240,8 @@ defmodule Zigris.Session do
          {:ok, max_crashes} <-
            normalize_max_crashes(Keyword.get(limits, :max_crashes, @default_max_crashes)),
          {:ok, callbacks} <- normalize_callbacks(Keyword.get(opts, :callbacks, %{})) do
-      compiled_fns = Enum.map(manifest.functions, &Wire.compile_fn_spec/1)
+      struct_map = Wire.normalize_struct_map(Keyword.get(opts, :structs))
+      compiled_fns = Enum.map(manifest.functions, &Wire.compile_fn_spec(&1, struct_map))
       fn_by_name = Map.new(compiled_fns, &{&1.name, &1})
       uses_shm? = Enum.any?(compiled_fns, & &1.uses_shm?)
 

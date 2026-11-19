@@ -7,34 +7,64 @@ defmodule Zigris.Pool do
   the pool supervisor (`read_concurrency: true`). Whenever a worker crashes or
   its `Session` restarts under supervision, the restarted `Session` automatically
   re-registers its new PID in its slot so calls never target stale dead PIDs.
+
+  Supports both explicit `pool_ref` handles (`start_link/1`) and OTP-supervised
+  named module pools (`start_supervised/1`, `children = [MyApp.Worker]`) with
+  automatic handle-affinity routing.
   """
 
   use Supervisor
 
-  alias Zigris.Session
+  alias Zigris.{Application, Session, Wire}
 
   @type pool_ref :: {:zigris_pool, pid(), :ets.tid(), pos_integer(), :atomics.atomics_ref()}
 
+  defmodule Registrar do
+    @moduledoc false
+    use GenServer
+
+    def start_link(arg), do: GenServer.start_link(__MODULE__, arg)
+
+    @impl true
+    def init({name, pool_ref}) do
+      Process.flag(:trap_exit, true)
+      :ets.insert(Application.named_pools_table(), {name, pool_ref})
+      {:ok, {name, pool_ref}}
+    end
+
+    @impl true
+    def terminate(_reason, {name, pool_ref}) do
+      table = Application.named_pools_table()
+
+      if :ets.whereis(table) != :undefined do
+        :ets.delete_object(table, {name, pool_ref})
+      end
+
+      :ok
+    end
+  end
+
   @doc """
-  Starts a supervised pool of `size` isolated worker sessions.
-  Returns `{:ok, pool_ref}` which can be passed directly to any generated
-  `MyWorker.fn(pool, ...)` function.
+  Starts a supervised pool of `size` isolated worker sessions and returns
+  `{:ok, pool_ref}` for explicit handle-based calls.
   """
   @spec start_link(keyword()) :: {:ok, pool_ref()} | {:error, term()}
   def start_link(opts) when is_list(opts) do
-    size = Keyword.get(opts, :size, max(System.schedulers_online(), 2))
+    size = Keyword.get(opts, :size, default_pool_size())
 
     if not is_integer(size) or size < 1 do
       {:error, {:invalid_pool_size, size}}
     else
       {sup_opts, worker_opts} = Keyword.split(opts, [:name, :size])
+      reg_name = Keyword.get(sup_opts, :name)
 
-      case Supervisor.start_link(__MODULE__, {size, worker_opts}, Keyword.take(sup_opts, [:name])) do
+      case Supervisor.start_link(
+             __MODULE__,
+             {size, reg_name, worker_opts},
+             Keyword.take(sup_opts, [:name])
+           ) do
         {:ok, sup_pid} ->
-          [{_id, first_pid, :worker, _} | _] = Supervisor.which_children(sup_pid)
-          {:ok, slot_table} = Session.pool_table(first_pid)
-          counter = :atomics.new(1, signed: false)
-          {:ok, {:zigris_pool, sup_pid, slot_table, size, counter}}
+          {:ok, build_pool_ref(sup_pid, size, reg_name)}
 
         {:error, _} = err ->
           err
@@ -43,11 +73,106 @@ defmodule Zigris.Pool do
   end
 
   @doc """
-  Stops the worker pool and all child worker OS processes cleanly.
+  OTP-Supervisor-compliant entry point returning `{:ok, sup_pid}` and registering
+  the pool under `opts[:name]` in the wait-free named pool table.
   """
-  @spec stop(pool_ref()) :: :ok
+  @spec start_supervised(keyword()) :: Supervisor.on_start()
+  def start_supervised(opts) when is_list(opts) do
+    size = Keyword.get(opts, :size, default_pool_size())
+
+    if not is_integer(size) or size < 1 do
+      {:error, {:invalid_pool_size, size}}
+    else
+      ensure_application_started!()
+      {sup_opts, worker_opts} = Keyword.split(opts, [:name, :size])
+      reg_name = Keyword.get(sup_opts, :name)
+
+      Supervisor.start_link(
+        __MODULE__,
+        {size, reg_name, worker_opts},
+        Keyword.take(sup_opts, [:name])
+      )
+    end
+  end
+
+  @doc """
+  Looks up a registered named pool (O(1) wait-free ETS lookup).
+  """
+  @spec whereis(atom()) :: {:ok, pool_ref()} | :error
+  def whereis(name) when is_atom(name) do
+    table = Application.named_pools_table()
+
+    if :ets.whereis(table) == :undefined do
+      :error
+    else
+      case :ets.lookup(table, name) do
+        [{^name, {:zigris_pool, sup_pid, _, _, _} = pool_ref}] ->
+          if Process.alive?(sup_pid), do: {:ok, pool_ref}, else: :error
+
+        _ ->
+          :error
+      end
+    end
+  end
+
+  @doc """
+  Stops a worker pool (by `pool_ref` or registered module name) cleanly.
+  """
+  @spec stop(pool_ref() | atom()) :: :ok
   def stop({:zigris_pool, sup_pid, _slot_table, _size, _counter}) do
     Supervisor.stop(sup_pid, :normal)
+  end
+
+  def stop(name) when is_atom(name) do
+    case whereis(name) do
+      {:ok, {:zigris_pool, sup_pid, _, _, _}} ->
+        if Process.whereis(Zigris.DefaultPoolSupervisor) do
+          case DynamicSupervisor.terminate_child(Zigris.DefaultPoolSupervisor, sup_pid) do
+            :ok -> :ok
+            {:error, :not_found} -> Supervisor.stop(sup_pid, :normal)
+          end
+        else
+          Supervisor.stop(sup_pid, :normal)
+        end
+
+      :error ->
+        :ok
+    end
+  end
+
+  @doc """
+  Dispatches a function call to the default supervised pool for `mod`, automatically
+  routing calls containing a `%Zigris.Handle{}` directly to the owning worker PID
+  and lazily starting a supervised pool on first call when not already in a supervision tree.
+  """
+  @spec call_default(atom(), (-> keyword()), String.t() | atom(), [term()], keyword()) ::
+          {:ok, term()} | {:error, term()}
+  def call_default(mod, runtime_opts_fun, fn_name, args, opts \\ [])
+      when is_atom(mod) and is_function(runtime_opts_fun, 0) do
+    case resolve_handle_affinity(args) do
+      {:handle_worker, worker_pid} ->
+        Session.call(worker_pid, fn_name, args, opts)
+
+      {:error, _} = err ->
+        err
+
+      :none ->
+        case ensure_default_pool(mod, runtime_opts_fun) do
+          {:ok, pool_ref} -> call(pool_ref, fn_name, args, opts)
+          {:error, _} = err -> err
+        end
+    end
+  end
+
+  @doc """
+  Returns aggregated stats for a registered default module pool.
+  """
+  @spec stats_default(atom(), (-> keyword())) :: {:ok, map()} | {:error, term()}
+  def stats_default(mod, runtime_opts_fun) when is_atom(mod) do
+    case ensure_default_pool(mod, runtime_opts_fun) do
+      {:ok, pool_ref} -> stats(pool_ref)
+      {:error, _} = err -> err
+    end
   end
 
   @doc """
@@ -56,8 +181,17 @@ defmodule Zigris.Pool do
   @spec call(pool_ref(), String.t() | atom(), [term()], keyword()) ::
           {:ok, term()} | {:error, term()}
   def call({:zigris_pool, _sup_pid, slot_table, size, counter}, fn_name, args, opts \\ []) do
-    idx = rem(:atomics.add_get(counter, 1, 1), size)
-    dispatch_with_retry(slot_table, idx, size, fn_name, args, opts, 2)
+    case resolve_handle_affinity(args) do
+      {:handle_worker, worker_pid} ->
+        Session.call(worker_pid, fn_name, args, opts)
+
+      {:error, _} = err ->
+        err
+
+      :none ->
+        idx = rem(:atomics.add_get(counter, 1, 1), size)
+        dispatch_with_retry(slot_table, idx, size, fn_name, args, opts, 2)
+    end
   end
 
   @doc """
@@ -99,17 +233,120 @@ defmodule Zigris.Pool do
   end
 
   @impl true
-  def init({size, worker_opts}) do
+  def init({size, reg_name, worker_opts}) do
     # Owned by this Supervisor: automatically cleaned up when the pool stops
     slot_table = :ets.new(:zigris_pool_slots, [:set, :public, read_concurrency: true])
+    counter = :atomics.new(1, signed: false)
 
-    children =
+    workers =
       for i <- 0..(size - 1) do
         child_opts = Keyword.put(worker_opts, :pool_slot, {slot_table, i})
         Supervisor.child_spec({Session, child_opts}, id: {:zigris_worker, i})
       end
 
+    children =
+      if is_atom(reg_name) and not is_nil(reg_name) do
+        pool_ref = {:zigris_pool, self(), slot_table, size, counter}
+
+        workers ++
+          [Supervisor.child_spec({Registrar, {reg_name, pool_ref}}, id: :zigris_pool_registrar)]
+      else
+        workers
+      end
+
     Supervisor.init(children, strategy: :one_for_one, max_restarts: size * 5, max_seconds: 10)
+  end
+
+  defp ensure_default_pool(mod, runtime_opts_fun) do
+    case whereis(mod) do
+      {:ok, pool_ref} ->
+        {:ok, pool_ref}
+
+      :error ->
+        ensure_application_started!()
+
+        :global.trans(
+          {:zigris_lazy_pool, mod},
+          fn ->
+            case whereis(mod) do
+              {:ok, pool_ref} ->
+                {:ok, pool_ref}
+
+              :error ->
+                opts = runtime_opts_fun.() |> Keyword.put(:name, mod)
+
+                spec = %{
+                  id: mod,
+                  start: {__MODULE__, :start_supervised, [opts]},
+                  type: :supervisor
+                }
+
+                case DynamicSupervisor.start_child(Zigris.DefaultPoolSupervisor, spec) do
+                  {:ok, _sup_pid} ->
+                    case whereis(mod) do
+                      {:ok, pool_ref} -> {:ok, pool_ref}
+                      :error -> {:error, :pool_registration_failed}
+                    end
+
+                  {:error, {:already_started, _}} ->
+                    whereis(mod) |> normalize_whereis()
+
+                  {:error, _} = err ->
+                    err
+                end
+            end
+          end,
+          [node()]
+        )
+    end
+  end
+
+  defp normalize_whereis({:ok, _} = ok), do: ok
+  defp normalize_whereis(:error), do: {:error, :pool_unavailable}
+
+  defp ensure_application_started! do
+    if :ets.whereis(Application.named_pools_table()) == :undefined or
+         Process.whereis(Zigris.DefaultPoolSupervisor) == nil do
+      {:ok, _} = Elixir.Application.ensure_all_started(:zigris)
+    end
+
+    :ok
+  end
+
+  defp build_pool_ref(sup_pid, size, reg_name) do
+    case reg_name && whereis(reg_name) do
+      {:ok, pool_ref} ->
+        pool_ref
+
+      _ ->
+        {_, first_pid, :worker, _} =
+          sup_pid
+          |> Supervisor.which_children()
+          |> Enum.find(fn {id, _, _, _} -> match?({:zigris_worker, _}, id) end)
+
+        {:ok, slot_table} = Session.pool_table(first_pid)
+        counter = :atomics.new(1, signed: false)
+        {:zigris_pool, sup_pid, slot_table, size, counter}
+    end
+  end
+
+  defp resolve_handle_affinity(args) do
+    case Wire.collect_handles(args) do
+      [] ->
+        :none
+
+      handles ->
+        workers = handles |> Enum.map(& &1.worker) |> Enum.uniq()
+
+        case workers do
+          [single_pid] when is_pid(single_pid) -> {:handle_worker, single_pid}
+          [_ | _] -> {:error, :cross_worker_handles}
+        end
+    end
+  end
+
+  defp default_pool_size do
+    min(max(System.schedulers_online(), 2), 8)
   end
 
   defp dispatch_with_retry(slot_table, idx, size, fn_name, args, opts, retries) do

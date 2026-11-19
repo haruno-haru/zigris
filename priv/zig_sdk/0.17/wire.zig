@@ -8,6 +8,7 @@ pub const header_size: usize = 12;
 pub const max_frame_bytes: u32 = 64 * 1024 * 1024;
 pub const max_slice_elements: u32 = 16 * 1024 * 1024;
 pub const max_nesting_depth: usize = 32;
+pub const auto_shm_threshold: usize = 64 * 1024;
 
 pub const Direction = enum {
     input,
@@ -252,9 +253,9 @@ pub fn isDmaBufFd(comptime T: type) bool {
     return T == shm.DmaBufFd;
 }
 
-/// Request-scoped tracker for mapped ShmSlice inputs, incoming DMA-BUF fds, and
-/// allocated ShmOut memfds so every mapping and FD is deterministically released
-/// even if a user function returns an error before serializing its response.
+/// Request-scoped tracker for mapped ShmSlice / transparent auto-SHM inputs,
+/// incoming DMA-BUF fds, and allocated ShmOut memfds so every mapping and FD
+/// is deterministically released even when a user function returns an error.
 pub const ShmCleanupList = struct {
     slices: [16]shm.ShmSlice = undefined,
     slice_count: usize = 0,
@@ -316,24 +317,41 @@ pub const ShmCleanupList = struct {
     }
 };
 
-fn typeInList(comptime T: type, comptime list: []const type) bool {
+pub fn typeInList(comptime T: type, comptime list: []const type) bool {
     inline for (list) |item| {
         if (item == T) return true;
     }
     return false;
 }
 
-pub fn typeContainsShmInput(comptime T: type, comptime isHandleFn: fn (type) bool) bool {
+pub fn isManagedResourcePtr(comptime T: type, comptime resource_types: []const type) bool {
+    return switch (@typeInfo(T)) {
+        .pointer => |ptr| ptr.size == .one and
+            ptr.sentinel() == null and
+            !ptr.attrs.@"volatile" and
+            !ptr.attrs.@"allowzero" and
+            typeInList(ptr.child, resource_types),
+        else => false,
+    };
+}
+
+pub fn typeContainsShmInput(
+    comptime T: type,
+    comptime isHandleFn: fn (type) bool,
+    comptime isResourceFn: fn (type) bool,
+    comptime resource_types: []const type,
+) bool {
     comptime {
-        if (isHandleFn(T)) return false;
+        if (isHandleFn(T) or isResourceFn(T) or isManagedResourcePtr(T, resource_types)) return false;
         if (isShmSlice(T) or isDmaBufFd(T)) return true;
         if (isShmOut(T)) return false;
         return switch (@typeInfo(T)) {
-            .pointer => |ptr| typeContainsShmInput(ptr.child, isHandleFn),
-            .optional => |opt| typeContainsShmInput(opt.child, isHandleFn),
+            .pointer => |ptr| ptr.child == u8 or
+                typeContainsShmInput(ptr.child, isHandleFn, isResourceFn, resource_types),
+            .optional => |opt| typeContainsShmInput(opt.child, isHandleFn, isResourceFn, resource_types),
             .@"struct" => |st| blk: {
                 for (st.field_types) |FT| {
-                    if (typeContainsShmInput(FT, isHandleFn)) break :blk true;
+                    if (typeContainsShmInput(FT, isHandleFn, isResourceFn, resource_types)) break :blk true;
                 }
                 break :blk false;
             },
@@ -342,24 +360,29 @@ pub fn typeContainsShmInput(comptime T: type, comptime isHandleFn: fn (type) boo
     }
 }
 
-pub fn minWireBytes(comptime T: type, comptime isHandleFn: fn (type) bool) usize {
+pub fn minWireBytes(
+    comptime T: type,
+    comptime isHandleFn: fn (type) bool,
+    comptime isResourceFn: fn (type) bool,
+    comptime resource_types: []const type,
+) usize {
     comptime {
-        if (isHandleFn(T)) return 8;
+        if (isHandleFn(T) or isResourceFn(T) or isManagedResourcePtr(T, resource_types)) return 8;
         if (isShmSlice(T)) return 16; // tag: u64 + len: u64
-        if (isShmOut(T)) return 5; // mode: u8 + len: u32 (or tag+len)
+        if (isShmOut(T)) return 5; // mode: u8 + len: u32
         if (isDmaBufFd(T)) return 8; // tag: u64
         return switch (@typeInfo(T)) {
             .void => 0,
             .bool => 1,
             .int => |info| info.bits / 8,
             .float => |info| info.bits / 8,
-            .pointer => 4,
+            .pointer => |ptr| if (ptr.child == u8) 5 else 4,
             .optional => 1,
             .@"enum" => 4,
             .@"struct" => |st| blk: {
                 var sum: usize = 0;
                 for (st.field_types) |FT| {
-                    sum += minWireBytes(FT, isHandleFn);
+                    sum += minWireBytes(FT, isHandleFn, isResourceFn, resource_types);
                 }
                 break :blk sum;
             },
@@ -379,16 +402,20 @@ fn isBulkLittleEndianNumeric(comptime T: type) bool {
 pub fn validateWireType(
     comptime T: type,
     comptime isHandleFn: fn (type) bool,
+    comptime isResourceFn: fn (type) bool,
+    comptime resource_types: []const type,
     comptime dir: Direction,
     comptime allow_void: bool,
     comptime allow_shm: bool,
 ) void {
-    validateWireTypeInner(T, isHandleFn, dir, allow_void, allow_shm, &.{}, 0);
+    validateWireTypeInner(T, isHandleFn, isResourceFn, resource_types, dir, allow_void, allow_shm, &.{}, 0);
 }
 
 fn validateWireTypeInner(
     comptime T: type,
     comptime isHandleFn: fn (type) bool,
+    comptime isResourceFn: fn (type) bool,
+    comptime resource_types: []const type,
     comptime dir: Direction,
     comptime allow_void: bool,
     comptime allow_shm: bool,
@@ -411,16 +438,30 @@ fn validateWireTypeInner(
 
     if (isHandleFn(T)) return;
 
+    if (isResourceFn(T)) {
+        if (dir != .output) {
+            @compileError("Zigris `Resource(T)` is an output ownership wrapper; accept `*T` or `*const T` (or `Handle(T)`) in input parameters.");
+        }
+        return;
+    }
+
+    if (isManagedResourcePtr(T, resource_types)) {
+        if (dir != .input) {
+            @compileError("Zigris cannot return raw pointer '" ++ @typeName(T) ++ "'. Return `zigris.Resource(T)` (via `zigris.own(...)`) or `zigris.Handle(T)`.");
+        }
+        return;
+    }
+
     if (isShmSlice(T)) {
         if (!allow_shm or dir != .input) {
-            @compileError("Zigris `ShmSlice` is only valid as an RPC input parameter (use `ShmOut` for zero-copy returns).");
+            @compileError("Zigris `ShmSlice` is only valid as an RPC input parameter (use `ShmOut` or `[]u8` for zero-copy returns).");
         }
         return;
     }
 
     if (isShmOut(T)) {
         if (!allow_shm or dir != .output) {
-            @compileError("Zigris `ShmOut` is only valid as an RPC return type (use `ShmSlice` for zero-copy inputs).");
+            @compileError("Zigris `ShmOut` is only valid as an RPC return type (use `ShmSlice` or `[]const u8` for zero-copy inputs).");
         }
         return;
     }
@@ -451,7 +492,7 @@ fn validateWireTypeInner(
         },
         .pointer => |ptr| {
             if (ptr.size != .slice) {
-                @compileError("Zigris wire ABI forbids raw pointers ('" ++ @typeName(T) ++ "'). Use slices or Zigris Handle(T).");
+                @compileError("Zigris wire ABI forbids raw pointers ('" ++ @typeName(T) ++ "'). Use slices, `zigris.Resource(T)`, or `zigris.Handle(T)`.");
             }
             if (ptr.sentinel() != null) {
                 @compileError("Zigris wire ABI does not allow sentinel-terminated slices ('" ++ @typeName(T) ++ "').");
@@ -464,12 +505,12 @@ fn validateWireTypeInner(
                     @compileError("Zigris wire ABI forbids non-natural slice alignment in '" ++ @typeName(T) ++ "'.");
                 }
             }
-            validateWireTypeInner(ptr.child, isHandleFn, dir, false, allow_shm, visited, depth + 1);
-            if (minWireBytes(ptr.child, isHandleFn) == 0) {
+            validateWireTypeInner(ptr.child, isHandleFn, isResourceFn, resource_types, dir, false, allow_shm, visited, depth + 1);
+            if (minWireBytes(ptr.child, isHandleFn, isResourceFn, resource_types) == 0) {
                 @compileError("Zigris wire ABI forbids zero-sized slice elements in '" ++ @typeName(T) ++ "'.");
             }
         },
-        .optional => |opt| validateWireTypeInner(opt.child, isHandleFn, dir, false, allow_shm, visited, depth + 1),
+        .optional => |opt| validateWireTypeInner(opt.child, isHandleFn, isResourceFn, resource_types, dir, false, allow_shm, visited, depth + 1),
         .@"struct" => |st| {
             if (st.is_tuple) {
                 @compileError("Zigris wire ABI forbids tuple structs ('" ++ @typeName(T) ++ "'). Use named structs.");
@@ -485,7 +526,7 @@ fn validateWireTypeInner(
                 if (attrs.@"comptime") {
                     @compileError("Zigris wire structs cannot contain comptime fields in '" ++ @typeName(T) ++ "'");
                 }
-                validateWireTypeInner(FT, isHandleFn, dir, false, allow_shm, next_visited, depth + 1);
+                validateWireTypeInner(FT, isHandleFn, isResourceFn, resource_types, dir, false, allow_shm, next_visited, depth + 1);
             }
         },
         .@"enum" => |en| {
@@ -507,12 +548,22 @@ pub fn decodeValue(
     reader: *Reader,
     arena: std.mem.Allocator,
     shm_cleanup: ?*ShmCleanupList,
+    handles: anytype,
     comptime isHandleFn: fn (type) bool,
+    comptime isResourceFn: fn (type) bool,
+    comptime resource_types: []const type,
 ) !T {
     if (comptime isHandleFn(T)) {
         const id = try reader.readInt(u32);
         const gen = try reader.readInt(u32);
         return .{ .id = id, .generation = gen };
+    }
+    if (comptime isManagedResourcePtr(T, resource_types)) {
+        const Child = @typeInfo(T).pointer.child;
+        const id = try reader.readInt(u32);
+        const gen = try reader.readInt(u32);
+        const ptr = try handles.getRaw(Child, id, gen);
+        return ptr;
     }
     if (comptime isShmSlice(T)) {
         const expected_tag = try reader.readInt(u64);
@@ -557,18 +608,52 @@ pub fn decodeValue(
         .int => try reader.readInt(T),
         .float => try reader.readFloat(T),
         .pointer => |ptr| blk: {
-            const count = try reader.readInt(u32);
             if (ptr.child == u8) {
-                const raw = try reader.readBytes(count);
-                if (ptr.attrs.@"const") {
-                    break :blk raw;
+                const mode = try reader.readInt(u8);
+                if (mode == 0) {
+                    // Inline bytes (fast path for < 64 KiB or stdio-only sessions)
+                    const count = try reader.readInt(u32);
+                    const raw = try reader.readBytes(count);
+                    if (ptr.attrs.@"const") {
+                        break :blk raw;
+                    } else {
+                        const copy = try arena.alloc(u8, raw.len);
+                        @memcpy(copy, raw);
+                        break :blk copy;
+                    }
+                } else if (mode == 1) {
+                    // Transparent auto-SHM zero-copy (for >= 64 KiB binaries or ShmBuf passed to []const u8)
+                    const expected_tag = try reader.readInt(u64);
+                    const byte_len = try reader.readInt(u64);
+                    if (byte_len > shm.max_shm_bytes) return error.FrameTooLarge;
+                    const got = try shm.Sideband.recvFd();
+                    if (got.tag != expected_tag) {
+                        shm.Sideband.closeFd(got.fd);
+                        return error.FdRecvFailed;
+                    }
+                    var mapped = shm.Sideband.mapReadOnly(got.fd, @intCast(byte_len)) catch |err| {
+                        shm.Sideband.closeFd(got.fd);
+                        return err;
+                    };
+                    if (shm_cleanup) |cl| {
+                        cl.trackSlice(mapped) catch |err| {
+                            shm.Sideband.releaseReadOnly(&mapped);
+                            return err;
+                        };
+                    }
+                    if (ptr.attrs.@"const") {
+                        break :blk mapped.bytes;
+                    } else {
+                        const copy = try arena.alloc(u8, mapped.bytes.len);
+                        @memcpy(copy, mapped.bytes);
+                        break :blk copy;
+                    }
                 } else {
-                    const copy = try arena.alloc(u8, raw.len);
-                    @memcpy(copy, raw);
-                    break :blk copy;
+                    return error.InvalidWireData;
                 }
             } else {
-                const min_elem = comptime minWireBytes(ptr.child, isHandleFn);
+                const count = try reader.readInt(u32);
+                const min_elem = comptime minWireBytes(ptr.child, isHandleFn, isResourceFn, resource_types);
                 if (count > max_slice_elements) return error.InvalidWireData;
                 if (count > reader.remaining() / min_elem) return error.TruncatedWireData;
                 const alloc_bytes = std.math.mul(usize, count, @sizeOf(ptr.child)) catch return error.FrameTooLarge;
@@ -580,7 +665,16 @@ pub fn decodeValue(
                     @memcpy(std.mem.sliceAsBytes(slice), raw);
                 } else {
                     for (slice) |*elem| {
-                        elem.* = try decodeValue(ptr.child, reader, arena, shm_cleanup, isHandleFn);
+                        elem.* = try decodeValue(
+                            ptr.child,
+                            reader,
+                            arena,
+                            shm_cleanup,
+                            handles,
+                            isHandleFn,
+                            isResourceFn,
+                            resource_types,
+                        );
                     }
                 }
                 break :blk slice;
@@ -590,14 +684,32 @@ pub fn decodeValue(
             const tag = try reader.readInt(u8);
             break :blk switch (tag) {
                 0 => null,
-                1 => try decodeValue(opt.child, reader, arena, shm_cleanup, isHandleFn),
+                1 => try decodeValue(
+                    opt.child,
+                    reader,
+                    arena,
+                    shm_cleanup,
+                    handles,
+                    isHandleFn,
+                    isResourceFn,
+                    resource_types,
+                ),
                 else => return error.InvalidWireData,
             };
         },
         .@"struct" => |st| blk: {
             var out: T = undefined;
             inline for (st.field_names, st.field_types) |fname, FT| {
-                @field(out, fname) = try decodeValue(FT, reader, arena, shm_cleanup, isHandleFn);
+                @field(out, fname) = try decodeValue(
+                    FT,
+                    reader,
+                    arena,
+                    shm_cleanup,
+                    handles,
+                    isHandleFn,
+                    isResourceFn,
+                    resource_types,
+                );
             }
             break :blk out;
         },
@@ -619,12 +731,22 @@ pub fn encodeValue(
     req_id: u32,
     shm_out_seq: *u64,
     shm_cleanup: ?*ShmCleanupList,
+    handles: anytype,
+    arena: std.mem.Allocator,
     sent_sideband: *bool,
     comptime isHandleFn: fn (type) bool,
+    comptime isResourceFn: fn (type) bool,
 ) !void {
     if (comptime isHandleFn(T)) {
         try writer.writeInt(u32, val.id);
         try writer.writeInt(u32, val.generation);
+        return;
+    }
+    if (comptime isResourceFn(T)) {
+        const Inner = T.InnerType;
+        const handle = try handles.create(Inner, val.value);
+        try writer.writeInt(u32, handle.id);
+        try writer.writeInt(u32, handle.generation);
         return;
     }
     if (comptime isShmOut(T)) {
@@ -635,12 +757,10 @@ pub fn encodeValue(
         const tag: u64 = (@as(u64, req_id) << 32) | @as(u64, @truncate(shm_out_seq.*));
         if (try shm.Sideband.sealAndSendOutput(&mutable, tag)) {
             sent_sideband.* = true;
-            // Mode 1: sealed zero-copy fd sent over sideband SCM_RIGHTS
             try writer.writeInt(u8, 1);
             try writer.writeInt(u64, tag);
             try writer.writeInt(u64, @intCast(mutable.len));
         } else {
-            // Mode 0: inline fallback bytes (macOS / Windows / stdio-only)
             try writer.writeInt(u8, 0);
             if (mutable.bytes.len > std.math.maxInt(u32)) return error.FrameTooLarge;
             try writer.writeInt(u32, @intCast(mutable.bytes.len));
@@ -655,29 +775,90 @@ pub fn encodeValue(
         .int => try writer.writeInt(T, val),
         .float => try writer.writeFloat(T, val),
         .pointer => |ptr| {
-            if (val.len > std.math.maxInt(u32)) return error.FrameTooLarge;
-            try writer.writeInt(u32, @intCast(val.len));
             if (ptr.child == u8) {
+                // Transparent auto-SHM zero-copy return on Linux for >= 64 KiB byte slices
+                if (builtin.os.tag == .linux and val.len >= auto_shm_threshold and shm.Sideband.isConnected()) {
+                    if (shm.Sideband.allocOutput(val.len, arena)) |allocated| {
+                        var mutable = allocated;
+                        if (mutable.fd >= 0) {
+                            @memcpy(mutable.bytes, val);
+                            shm_out_seq.* +%= 1;
+                            if (shm_out_seq.* == 0) shm_out_seq.* = 1;
+                            const tag: u64 = (@as(u64, req_id) << 32) | @as(u64, @truncate(shm_out_seq.*));
+                            if (try shm.Sideband.sealAndSendOutput(&mutable, tag)) {
+                                sent_sideband.* = true;
+                                try writer.writeInt(u8, 1);
+                                try writer.writeInt(u64, tag);
+                                try writer.writeInt(u64, @intCast(val.len));
+                                return;
+                            }
+                        }
+                    } else |_| {}
+                }
+                // Inline bytes (mode 0)
+                if (val.len > std.math.maxInt(u32)) return error.FrameTooLarge;
+                try writer.writeInt(u8, 0);
+                try writer.writeInt(u32, @intCast(val.len));
                 try writer.writeSlice(val);
-            } else if (comptime isBulkLittleEndianNumeric(ptr.child)) {
-                try writer.writeSlice(std.mem.sliceAsBytes(val));
             } else {
-                for (val) |elem| {
-                    try encodeValue(ptr.child, elem, writer, req_id, shm_out_seq, shm_cleanup, sent_sideband, isHandleFn);
+                if (val.len > std.math.maxInt(u32)) return error.FrameTooLarge;
+                try writer.writeInt(u32, @intCast(val.len));
+                if (comptime isBulkLittleEndianNumeric(ptr.child)) {
+                    try writer.writeSlice(std.mem.sliceAsBytes(val));
+                } else {
+                    for (val) |elem| {
+                        try encodeValue(
+                            ptr.child,
+                            elem,
+                            writer,
+                            req_id,
+                            shm_out_seq,
+                            shm_cleanup,
+                            handles,
+                            arena,
+                            sent_sideband,
+                            isHandleFn,
+                            isResourceFn,
+                        );
+                    }
                 }
             }
         },
         .optional => |opt| {
             if (val) |inner| {
                 try writer.writeInt(u8, 1);
-                try encodeValue(opt.child, inner, writer, req_id, shm_out_seq, shm_cleanup, sent_sideband, isHandleFn);
+                try encodeValue(
+                    opt.child,
+                    inner,
+                    writer,
+                    req_id,
+                    shm_out_seq,
+                    shm_cleanup,
+                    handles,
+                    arena,
+                    sent_sideband,
+                    isHandleFn,
+                    isResourceFn,
+                );
             } else {
                 try writer.writeInt(u8, 0);
             }
         },
         .@"struct" => |st| {
             inline for (st.field_names, st.field_types) |fname, FT| {
-                try encodeValue(FT, @field(val, fname), writer, req_id, shm_out_seq, shm_cleanup, sent_sideband, isHandleFn);
+                try encodeValue(
+                    FT,
+                    @field(val, fname),
+                    writer,
+                    req_id,
+                    shm_out_seq,
+                    shm_cleanup,
+                    handles,
+                    arena,
+                    sent_sideband,
+                    isHandleFn,
+                    isResourceFn,
+                );
             }
         },
         .@"enum" => |en| {
@@ -775,10 +956,19 @@ pub fn jsonEscapeComptime(comptime s: []const u8) []const u8 {
     }
 }
 
-pub fn comptimeTypeJson(comptime T: type, comptime isHandleFn: fn (type) bool, comptime handleInnerFn: fn (type) type) []const u8 {
+pub fn comptimeTypeJson(
+    comptime T: type,
+    comptime isHandleFn: fn (type) bool,
+    comptime isResourceFn: fn (type) bool,
+    comptime handleInnerFn: fn (type) type,
+    comptime resource_types: []const type,
+) []const u8 {
     comptime {
-        if (isHandleFn(T)) {
+        if (isHandleFn(T) or isResourceFn(T)) {
             return "{\"handle\":" ++ jsonEscapeComptime(shortTypeName(handleInnerFn(T))) ++ "}";
+        }
+        if (isManagedResourcePtr(T, resource_types)) {
+            return "{\"handle\":" ++ jsonEscapeComptime(shortTypeName(@typeInfo(T).pointer.child)) ++ "}";
         }
         if (isShmSlice(T)) return "\"shm_slice\"";
         if (isShmOut(T)) return "\"shm_out\"";
@@ -794,16 +984,16 @@ pub fn comptimeTypeJson(comptime T: type, comptime isHandleFn: fn (type) bool, c
             .pointer => |ptr| if (ptr.child == u8)
                 "\"bytes\""
             else
-                "{\"list\":" ++ comptimeTypeJson(ptr.child, isHandleFn, handleInnerFn) ++ "}",
-            .optional => |opt| "{\"optional\":" ++ comptimeTypeJson(opt.child, isHandleFn, handleInnerFn) ++ "}",
+                "{\"list\":" ++ comptimeTypeJson(ptr.child, isHandleFn, isResourceFn, handleInnerFn, resource_types) ++ "}",
+            .optional => |opt| "{\"optional\":" ++ comptimeTypeJson(opt.child, isHandleFn, isResourceFn, handleInnerFn, resource_types) ++ "}",
             .@"struct" => |st| blk: {
                 var s: []const u8 = "{\"struct\":{\"fields\":[";
                 for (st.field_names, st.field_types, 0..) |fname, FT, i| {
                     if (i > 0) s = s ++ ",";
                     s = s ++ "{\"name\":" ++ jsonEscapeComptime(fname) ++
-                        ",\"type\":" ++ comptimeTypeJson(FT, isHandleFn, handleInnerFn) ++ "}";
+                        ",\"type\":" ++ comptimeTypeJson(FT, isHandleFn, isResourceFn, handleInnerFn, resource_types) ++ "}";
                 }
-                break :blk s ++ "]}}";
+                break :blk s ++ "],\"name\":" ++ jsonEscapeComptime(shortTypeName(T)) ++ "}}";
             },
             .@"enum" => |en| blk: {
                 var s: []const u8 = "{\"enum\":[";
