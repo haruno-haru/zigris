@@ -1,7 +1,7 @@
 defmodule Zigris.DxTest do
   use ExUnit.Case, async: false
 
-  alias Zigris.{Compiler, Handle, ShmBuf}
+  alias Zigris.{CallError, Compiler, Error, Handle, ShmBuf, TimeoutError}
 
   defmodule FrameInfo do
     defstruct [:length, :checksum, :tag]
@@ -9,7 +9,7 @@ defmodule Zigris.DxTest do
 
   # Zero @import("zigris"), zero Ctx, zero separate .zig file, zero manual start_link!
   defmodule PureInline do
-    use Zigris.Worker, pool_size: 2
+    use Zigris.Worker, pool_size: 2, timeout: 3_000
 
     ~Z"""
     const std = @import("std");
@@ -37,10 +37,18 @@ defmodule Zigris.DxTest do
         for (data) |b| total += b;
         return total;
     }
+
+    pub fn hang_for_timeout() u32 {
+        var x: u64 = 0;
+        while (true) {
+            std.mem.doNotOptimizeAway(&x);
+            x +%= 1;
+        }
+    }
     """
   end
 
-  # OTP-supervised module pool + Resource(T) + direct *T / *const T + Elixir struct hydration
+  # OTP-supervised module pool + Resource(T) + direct *T / *const T + Elixir struct hydration + void / !void
   defmodule SupervisedOps do
     use Zigris.Worker,
       structs: [FrameInfo]
@@ -84,24 +92,36 @@ defmodule Zigris.DxTest do
         };
     }
 
-    // Direct `*const OwnedBuf` parameter
+    // Direct `*const OwnedBuf` parameter (infallible: returns integer directly, no `!`)
     pub fn buf_edits(buf: *const OwnedBuf) u32 {
         return buf.edits;
+    }
+
+    // Infallible `void` returns `:ok` directly
+    pub fn touch(buf: *OwnedBuf) void {
+        buf.edits += 1;
+    }
+
+    // Fallible `!void` returns `:ok | {:error, atom()}` (never `{:ok, :ok}`)
+    pub fn reset_edits(buf: *OwnedBuf) !void {
+        if (buf.edits == 0) return error.AlreadyZero;
+        buf.edits = 0;
     }
     """
   end
 
-  test "1. zero-ceremony ~Z pure Zig (no @import(\"zigris\"), no Ctx, no start_link) + transparent >= 64 KiB zero-copy" do
+  test "1. zero-ceremony ~Z pure Zig (direct return, no redundant !) + transparent >= 64 KiB zero-copy + TimeoutError" do
     try do
-      # Zero-arg, multi-arg, bang variants, and trailing keyword opts without passing any worker PID
-      assert {:ok, 777} == PureInline.ping()
-      assert 777 == PureInline.ping!()
-      assert {:ok, 777} == PureInline.ping(timeout: 2_000)
-      assert {:ok, 42} == PureInline.add(19, 23)
-      assert 42 == PureInline.add!(19, 23)
-      assert {:ok, 30} == PureInline.add(10, 20, timeout: 2_000)
+      # Infallible Zig functions return directly without `!` and do not generate redundant `!` variants
+      assert 777 == PureInline.ping()
+      assert 777 == PureInline.ping(timeout: 2_000)
+      assert 42 == PureInline.add(19, 23)
+      assert 30 == PureInline.add(10, 20, timeout: 2_000)
+      refute function_exported?(PureInline, :ping!, 0)
+      refute function_exported?(PureInline, :add!, 2)
 
-      # Inline fast path (< 64 KiB)
+      # Fallible Zig function (`![]u8`) returns `{:ok, _} | {:error, _}` AND generates `!`
+      assert {:ok, <<20, 255, 10>>} == PureInline.brighten(<<10, 250, 0>>, 10)
       assert <<20, 255, 10>> == PureInline.brighten!(<<10, 250, 0>>, 10)
 
       # Automatic zero-copy threshold (>= 64 KiB) on plain `[]const u8` -> `[]u8`!
@@ -113,14 +133,25 @@ defmodule Zigris.DxTest do
       assert binary_part(bright, 0, 8) == <<11, 12, 13, 14, 11, 12, 13, 14>>
       IO.puts("\n  [Zigris Auto-SHM] 2 MiB pure []const u8 -> []u8 brighten: #{dt} us")
 
-      # Reusable ShmBuf passed straight into a pure Zig `[]const u8` function
+      # Reusable ShmBuf passed straight into a pure Zig `[]const u8` function (no `!` needed!)
       {:ok, shm} = ShmBuf.from_binary(big_2mib)
 
       try do
-        assert 10 * 512 * 1024 == PureInline.sum_bytes!(shm)
+        assert 10 * 512 * 1024 == PureInline.sum_bytes(shm)
       after
         ShmBuf.close(shm)
       end
+
+      # Per-call timeout raises structured Zigris.TimeoutError and cleanly restarts worker
+      te =
+        assert_raise TimeoutError, fn ->
+          PureInline.hang_for_timeout(timeout: 120)
+        end
+
+      assert te.function == "hang_for_timeout"
+      assert te.timeout_ms == 120
+      assert te.worker_restarted? == true
+      assert 99 == PureInline.add(40, 59)
 
       # Default lazy pool reports live stats
       {:ok, %{pool_size: 2}} = PureInline.stats()
@@ -129,12 +160,20 @@ defmodule Zigris.DxTest do
     end
   end
 
-  test "2. OTP supervision child_spec + Resource(T) + direct *T/*const T + automatic handle affinity + Elixir struct hydration" do
+  test "2. OTP supervision child_spec + Resource(T) + direct *T/*const T + void/!void + handle affinity + Elixir struct hydration" do
     # Standard OTP Supervisor placement: `children = [{SupervisedOps, size: 4}]`
     {:ok, app_sup} = Supervisor.start_link([{SupervisedOps, size: 4}], strategy: :one_for_one)
 
     try do
       assert {:error, :empty_seed} == SupervisedOps.create_buf("")
+
+      biz_err =
+        assert_raise Error, fn ->
+          SupervisedOps.create_buf!("")
+        end
+
+      assert biz_err.reason == :empty_seed
+      assert biz_err.function == "create_buf"
 
       # Allocate 8 stateful resources distributed across all 4 workers in the pool
       handles =
@@ -157,15 +196,29 @@ defmodule Zigris.DxTest do
                  SupervisedOps.append_and_info(h, "run")
 
         assert len == byte_size(expected_seed)
-        assert {:ok, 1} == SupervisedOps.buf_edits(h)
+        assert 1 == SupervisedOps.buf_edits(h)
         assert %FrameInfo{tag: "run#2"} = SupervisedOps.append_and_info!(h, "run")
-        assert 2 == SupervisedOps.buf_edits!(h)
+        assert 2 == SupervisedOps.buf_edits(h)
+
+        # Infallible `void` returns `:ok`; fallible `!void` returns `:ok | {:error, atom()}`
+        assert :ok == SupervisedOps.touch(h)
+        assert 3 == SupervisedOps.buf_edits(h)
+        assert :ok == SupervisedOps.reset_edits(h)
+        assert 0 == SupervisedOps.buf_edits(h)
+        assert {:error, :already_zero} == SupervisedOps.reset_edits(h)
+        assert_raise Error, ~r/already_zero/, fn -> SupervisedOps.reset_edits!(h) end
       end
 
       # Drop via 1-arg drop_handle(handle) without passing any worker PID
       for h <- handles do
         assert :ok == SupervisedOps.drop_handle(h)
-        assert {:error, :stale_handle} == SupervisedOps.buf_edits(h)
+
+        stale_err =
+          assert_raise CallError, fn ->
+            SupervisedOps.buf_edits(h)
+          end
+
+        assert stale_err.reason == :stale_handle
       end
 
       {:ok, %{pool_size: 4, active_handles: 0}} = SupervisedOps.stats()

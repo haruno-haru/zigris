@@ -61,6 +61,81 @@ pub fn own(value: anytype) Resource(@TypeOf(value)) {
     return .{ .value = value };
 }
 
+fn SliceElem(comptime S: type) type {
+    return switch (@typeInfo(S)) {
+        .pointer => |p| if (p.size == .slice)
+            p.child
+        else
+            @compileError("zigris.tensor expects a slice, got " ++ @typeName(S)),
+        else => @compileError("zigris.tensor expects a slice, got " ++ @typeName(S)),
+    };
+}
+
+/// Contiguous, naturally aligned N-dimensional tensor view for zero-copy Nx interop.
+/// Inputs received from Elixir/Nx expose read-only `data: []const T` (page-aligned when
+/// transferred via >= 64 KiB auto-SHM, safe for `@Vector` SIMD loads).
+pub fn Tensor(comptime T: type) type {
+    comptime {
+        if (!wire.isTensorElemType(T)) {
+            @compileError("zigris.Tensor(T) only supports u8/u16/u32/u64/i8/i16/i32/i64/f16/f32/f64, got " ++ @typeName(T));
+        }
+    }
+
+    return struct {
+        const Self = @This();
+        pub const __zigris_tensor_marker = true;
+        pub const ElemType = T;
+
+        data: []const T,
+        dims: [wire.max_tensor_rank]u64 = @splat(0),
+        rank: u8 = 0,
+
+        pub fn shape(self: *const Self) []const u64 {
+            return self.dims[0..self.rank];
+        }
+
+        pub fn len(self: *const Self) usize {
+            return self.data.len;
+        }
+
+        pub fn dim(self: *const Self, axis: usize) u64 {
+            return self.dims[axis];
+        }
+
+        pub fn fromSlice(buf: []const T, new_shape: []const u64) !Self {
+            if (new_shape.len > wire.max_tensor_rank) return error.InvalidTensorShape;
+            var total: usize = 1;
+            var dims_arr: [wire.max_tensor_rank]u64 = @splat(0);
+            for (new_shape, 0..) |d, i| {
+                dims_arr[i] = d;
+                const d_usize = std.math.cast(usize, d) orelse return error.InvalidTensorShape;
+                total = std.math.mul(usize, total, d_usize) catch return error.InvalidTensorShape;
+            }
+            if (total != buf.len) return error.InvalidTensorShape;
+            return .{
+                .data = buf,
+                .dims = dims_arr,
+                .rank = @intCast(new_shape.len),
+            };
+        }
+
+        /// Returns a new `Tensor` wrapping `buf` with the exact same shape as `self`.
+        pub fn like(self: *const Self, buf: anytype) !Tensor(SliceElem(@TypeOf(buf))) {
+            return Tensor(SliceElem(@TypeOf(buf))).fromSlice(buf, self.shape());
+        }
+    };
+}
+
+/// Wraps a contiguous numeric slice and shape dimensions into a `zigris.Tensor(T)`.
+pub fn tensor(data: anytype, new_shape: []const u64) !Tensor(SliceElem(@TypeOf(data))) {
+    return Tensor(SliceElem(@TypeOf(data))).fromSlice(data, new_shape);
+}
+
+/// Wraps a contiguous numeric slice into a `zigris.Tensor(T)` matching another tensor's shape.
+pub fn tensorLike(data: anytype, other: anytype) !Tensor(SliceElem(@TypeOf(data))) {
+    return Tensor(SliceElem(@TypeOf(data))).fromSlice(data, other.shape());
+}
+
 pub fn isHandleType(comptime T: type) bool {
     return switch (@typeInfo(T)) {
         .@"struct" => @hasDecl(T, "__zigris_handle_marker") and T.__zigris_handle_marker,
@@ -642,12 +717,14 @@ pub fn buildManifestJson(comptime Mod: type) struct { json: []const u8, abi_hash
             args_json = args_json ++ "]";
 
             const RT = finfo.return_type.?;
+            const is_fallible = @typeInfo(RT) == .error_union;
             const PayloadT = switch (@typeInfo(RT)) {
                 .error_union => |eu| eu.payload,
                 else => RT,
             };
             const ret_json = wire.comptimeTypeJson(PayloadT, isHandleType, isResourceType, handleInnerType, resource_types);
             const errs_json = errorSetJsonComptime(RT);
+            const fallible_json = if (is_fallible) "true" else "false";
 
             if (fn_id > 0) {
                 funcs_abi_json = funcs_abi_json ++ ",";
@@ -656,12 +733,14 @@ pub fn buildManifestJson(comptime Mod: type) struct { json: []const u8, abi_hash
 
             const abi_entry = "{\"args\":" ++ args_json ++
                 ",\"errors\":" ++ errs_json ++
+                ",\"fallible\":" ++ fallible_json ++
                 ",\"id\":" ++ std.fmt.comptimePrint("{d}", .{fn_id}) ++
                 ",\"name\":" ++ wire.jsonEscapeComptime(dname) ++
                 ",\"return\":" ++ ret_json ++ "}";
 
             const full_entry = "{\"args\":" ++ args_json ++
                 ",\"errors\":" ++ errs_json ++
+                ",\"fallible\":" ++ fallible_json ++
                 ",\"id\":" ++ std.fmt.comptimePrint("{d}", .{fn_id}) ++
                 ",\"name\":" ++ wire.jsonEscapeComptime(dname) ++
                 ",\"return\":" ++ ret_json ++
@@ -746,6 +825,7 @@ fn dispatchCall(
     reply_writer: *wire.BufferWriter,
     shm_out_seq: *u64,
     sideband_tainted: *bool,
+    is_user_error: *bool,
 ) !void {
     const decls = @typeInfo(Mod).@"struct".decl_names;
     const resource_types = comptime collectRegisteredResourceTypes(Mod);
@@ -812,7 +892,10 @@ fn dispatchCall(
                 var sent_sideband_out = false;
                 switch (@typeInfo(RT)) {
                     .error_union => |eu| {
-                        const res = try @call(.auto, func, call_args);
+                        const res = @call(.auto, func, call_args) catch |err| {
+                            is_user_error.* = true;
+                            return err;
+                        };
                         wire.encodeValue(
                             eu.payload,
                             res,
@@ -1043,14 +1126,16 @@ pub fn serve(comptime Mod: type) !void {
                 };
 
                 var sideband_tainted = false;
+                var is_user_error = false;
                 total_calls += 1;
                 try reply_writer.beginFrame();
-                if (dispatchCall(Mod, fn_id, hdr.req_id, args_slice, &ctx, &reply_writer, &shm_out_seq, &sideband_tainted)) |_| {
+                if (dispatchCall(Mod, fn_id, hdr.req_id, args_slice, &ctx, &reply_writer, &shm_out_seq, &sideband_tainted, &is_user_error)) |_| {
                     if (!reply_writer.flushFrame(crash.rpc_out, .reply_ok, hdr.req_id)) return;
                 } else |err| {
                     var ebuf: [255]u8 = undefined;
                     const ename = wire.pascalToSnakeBuf(@errorName(err), &ebuf);
-                    if (!wire.writeFrameHandle(crash.rpc_out, .reply_err, hdr.req_id, ename)) return;
+                    const err_flags: u8 = if (is_user_error) 1 else 0;
+                    if (!wire.writeFrameHandleFlags(crash.rpc_out, .reply_err, err_flags, hdr.req_id, ename)) return;
                     if (sideband_tainted or err == error.FdRecvFailed or err == error.FdSendFailed) {
                         return;
                     }

@@ -9,7 +9,7 @@ defmodule Zigris.Wire do
   synchronous reverse callbacks.
   """
 
-  alias Zigris.{DmaBuf, Handle, ShmBuf, ShmNif}
+  alias Zigris.{DmaBuf, Handle, ShmBuf, ShmNif, Tensor}
 
   @magic "ZR"
   @header_size 12
@@ -172,6 +172,7 @@ defmodule Zigris.Wire do
       arity: length(compiled_args),
       arg_types: compiled_args,
       return_type: compiled_ret,
+      fallible?: Map.get(f, "fallible", false),
       return_has_handles?: type_has_handles?(compiled_ret),
       uses_shm?: uses_shm?,
       declared_errors: declared_errors
@@ -197,6 +198,12 @@ defmodule Zigris.Wire do
   def compile_type("shm_out", _), do: :shm_out
   def compile_type("dmabuf_fd", _), do: :dmabuf_fd
   def compile_type(%{"handle" => name}, _) when is_binary(name), do: {:handle, name}
+
+  def compile_type(%{"tensor" => dtype}, _) when is_binary(dtype) do
+    {nx_type, elem_bytes} = Tensor.dtype_from_wire(dtype)
+    {:tensor, nx_type, elem_bytes}
+  end
+
   def compile_type(%{"optional" => inner}, sm), do: {:optional, compile_type(inner, sm)}
 
   def compile_type(%{"list" => inner}, sm) do
@@ -245,6 +252,7 @@ defmodule Zigris.Wire do
   def min_wire_bytes(:shm_out), do: 5
   def min_wire_bytes(:dmabuf_fd), do: 8
   def min_wire_bytes({:handle, _}), do: 8
+  def min_wire_bytes({:tensor, _, _}), do: 6
   def min_wire_bytes({:optional, _}), do: 1
   def min_wire_bytes({:list, _, _}), do: 4
   def min_wire_bytes({:enum, _, _, _}), do: 4
@@ -264,6 +272,7 @@ defmodule Zigris.Wire do
   defp type_has_handles?(_), do: false
 
   defp type_uses_shm?(t) when t in [:bytes, :shm_slice, :shm_out, :dmabuf_fd], do: true
+  defp type_uses_shm?({:tensor, _, _}), do: true
   defp type_uses_shm?({:optional, inner}), do: type_uses_shm?(inner)
   defp type_uses_shm?({:list, inner, _}), do: type_uses_shm?(inner)
 
@@ -522,6 +531,25 @@ defmodule Zigris.Wire do
     end
   end
 
+  defp encode_value_acc({:tensor, nx_type, elem_bytes}, val, ctx, fds) do
+    case Tensor.extract_input(val, nx_type, elem_bytes) do
+      {:ok, dims, data} ->
+        rank = length(dims)
+        dims_bin = for d <- dims, into: <<>>, do: <<d::64-unsigned-little>>
+
+        case encode_value_acc(:bytes, data, ctx, fds) do
+          {:ok, payload_enc, fds2} ->
+            {:ok, [<<rank::8>>, dims_bin, payload_enc], fds2}
+
+          {:error, reason, fds2} ->
+            {:error, reason, fds2}
+        end
+
+      {:error, reason} ->
+        {:error, reason, fds}
+    end
+  end
+
   defp encode_value_acc({:optional, _inner}, nil, _ctx, fds), do: {:ok, <<0>>, fds}
 
   defp encode_value_acc({:optional, inner}, val, ctx, fds) do
@@ -724,6 +752,25 @@ defmodule Zigris.Wire do
     }
 
     {:ok, handle, rest}
+  end
+
+  def decode_value({:tensor, nx_type, elem_bytes}, <<rank::8, rest::binary>>, ctx)
+      when rank <= 8 and byte_size(rest) >= rank * 8 do
+    dims_bytes = rank * 8
+    <<dims_bin::binary-size(^dims_bytes), payload_bin::binary>> = rest
+    dims = for <<d::64-unsigned-little <- dims_bin>>, do: d
+    expected_bytes = Enum.reduce(dims, 1, &(&1 * &2)) * elem_bytes
+
+    case decode_value(:bytes, payload_bin, ctx) do
+      {:ok, raw_bin, tail} when byte_size(raw_bin) == expected_bytes ->
+        {:ok, Tensor.hydrate_output(raw_bin, nx_type, List.to_tuple(dims)), tail}
+
+      {:ok, raw_bin, _tail} ->
+        {:error, {:tensor_byte_size_mismatch, expected: expected_bytes, got: byte_size(raw_bin)}}
+
+      {:error, _} = err ->
+        err
+    end
   end
 
   def decode_value({:optional, _inner}, <<0, rest::binary>>, _ctx), do: {:ok, nil, rest}

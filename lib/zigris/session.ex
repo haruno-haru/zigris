@@ -53,7 +53,8 @@ defmodule Zigris.Session do
                          :memfd_seal_failed,
                          :too_many_shm_buffers,
                          :access_denied,
-                         :permission_denied
+                         :permission_denied,
+                         :invalid_tensor_shape
                        ])
 
   defstruct [
@@ -105,6 +106,17 @@ defmodule Zigris.Session do
   @spec call(GenServer.server(), String.t() | atom(), [term()], keyword()) ::
           {:ok, term()} | {:error, term()}
   def call(server, fn_name, args, opts \\ []) do
+    case call_typed(server, fn_name, args, opts) do
+      {:ok, _} = ok -> ok
+      {:zig_error, reason} -> {:error, reason}
+      {:infra_error, reason} -> {:error, reason}
+    end
+  end
+
+  @doc false
+  @spec call_typed(GenServer.server(), String.t() | atom(), [term()], keyword()) ::
+          {:ok, term()} | {:zig_error, term()} | {:infra_error, term()}
+  def call_typed(server, fn_name, args, opts \\ []) do
     req_timeout = Keyword.get(opts, :timeout)
     on_event = Keyword.get(opts, :on_event)
     callers = [self() | List.wrap(Process.get(:"$callers"))]
@@ -116,22 +128,36 @@ defmodule Zigris.Session do
         nil -> :infinity
       end
 
-    if is_function(on_event, 2) do
-      call_with_event_callback(
-        server,
-        to_string(fn_name),
-        args,
-        callers,
-        req_timeout,
-        gen_timeout,
-        on_event
-      )
-    else
-      GenServer.call(
-        server,
-        {:rpc_call, to_string(fn_name), args, self(), callers, req_timeout},
-        gen_timeout
-      )
+    raw =
+      try do
+        if is_function(on_event, 2) do
+          call_with_event_callback(
+            server,
+            to_string(fn_name),
+            args,
+            callers,
+            req_timeout,
+            gen_timeout,
+            on_event
+          )
+        else
+          GenServer.call(
+            server,
+            {:rpc_call, to_string(fn_name), args, self(), callers, req_timeout},
+            gen_timeout
+          )
+        end
+      catch
+        :exit, {:timeout, _} -> {:infra_error, {:call_timeout, req_timeout}}
+        :exit, {:noproc, _} -> {:infra_error, :worker_not_running}
+        :exit, {reason, _} -> {:infra_error, {:worker_exited, reason}}
+      end
+
+    case raw do
+      {:ok, _} = ok -> ok
+      {:zig_error, _} = zerr -> zerr
+      {:infra_error, _} = ierr -> ierr
+      {:error, reason} -> {:infra_error, reason}
     end
   end
 
@@ -250,7 +276,9 @@ defmodule Zigris.Session do
           MapSet.union(acc, f.declared_errors)
         end)
 
-      call_timeout_ms = Keyword.get(limits, :call_timeout_ms, @default_call_timeout)
+      call_timeout_ms =
+        Keyword.get(opts, :timeout) ||
+          Keyword.get(limits, :call_timeout_ms, @default_call_timeout)
 
       state = %__MODULE__{
         binary_path: binary_path,
@@ -386,6 +414,7 @@ defmodule Zigris.Session do
           reason: :timeout_killed,
           req_id: req_id,
           function: fn_name,
+          timeout_ms: Map.get(entry, :timeout_ms),
           message: "Worker killed after call timed out (req_id=#{req_id})"
         }
 
@@ -560,6 +589,7 @@ defmodule Zigris.Session do
                                 event_ref: event_ref,
                                 fn_spec: fn_spec,
                                 req_id: req_id,
+                                timeout_ms: eff_timeout,
                                 timer_ref: timer_ref
                               }
 
@@ -806,8 +836,8 @@ defmodule Zigris.Session do
     handle_reply_ok(req_id, payload, state)
   end
 
-  defp handle_frame({@frame_reply_err, _flags, req_id, payload}, state) do
-    handle_reply_err(req_id, payload, state)
+  defp handle_frame({@frame_reply_err, flags, req_id, payload}, state) do
+    handle_reply_err(flags, req_id, payload, state)
   end
 
   defp handle_frame(_other, state), do: state
@@ -971,12 +1001,13 @@ defmodule Zigris.Session do
     end
   end
 
-  defp handle_reply_err(req_id, payload, state) do
+  defp handle_reply_err(flags, req_id, payload, state) do
     case state.in_flight do
       %{req_id: ^req_id, reply_to: target, timer_ref: tref} ->
         cancel_timer(tref)
         reason = safe_error_reason(payload, state.allowed_errors)
-        reply_to(target, {:error, reason})
+        reply = if flags == 1, do: {:zig_error, reason}, else: {:error, reason}
+        reply_to(target, reply)
         drain_wait_queue(%{state | in_flight: nil})
 
       _ ->

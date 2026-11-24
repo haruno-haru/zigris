@@ -111,6 +111,7 @@ defmodule Zigris.Compiler do
          %{
            binary_path: binary_path,
            binary_sha256: sha256_hex(bin_bytes),
+           source_path: abs_source,
            manifest: manifest,
            target: target_label,
            cpu: cpu,

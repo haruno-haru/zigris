@@ -15,6 +15,7 @@ defmodule Zigris.Crash do
           stacktrace: [String.t()],
           req_id: non_neg_integer() | nil,
           function: String.t() | nil,
+          timeout_ms: pos_integer() | :infinity | nil,
           stderr_tail: String.t()
         }
 
@@ -27,6 +28,7 @@ defmodule Zigris.Crash do
             stacktrace: [],
             req_id: nil,
             function: nil,
+            timeout_ms: nil,
             stderr_tail: ""
 
   @doc """

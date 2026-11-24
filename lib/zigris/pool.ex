@@ -149,17 +149,25 @@ defmodule Zigris.Pool do
           {:ok, term()} | {:error, term()}
   def call_default(mod, runtime_opts_fun, fn_name, args, opts \\ [])
       when is_atom(mod) and is_function(runtime_opts_fun, 0) do
+    normalize_typed(call_default_typed(mod, runtime_opts_fun, fn_name, args, opts))
+  end
+
+  @doc false
+  @spec call_default_typed(atom(), (-> keyword()), String.t() | atom(), [term()], keyword()) ::
+          {:ok, term()} | {:zig_error, term()} | {:infra_error, term()}
+  def call_default_typed(mod, runtime_opts_fun, fn_name, args, opts \\ [])
+      when is_atom(mod) and is_function(runtime_opts_fun, 0) do
     case resolve_handle_affinity(args) do
       {:handle_worker, worker_pid} ->
-        Session.call(worker_pid, fn_name, args, opts)
+        Session.call_typed(worker_pid, fn_name, args, opts)
 
-      {:error, _} = err ->
-        err
+      {:error, reason} ->
+        {:infra_error, reason}
 
       :none ->
         case ensure_default_pool(mod, runtime_opts_fun) do
-          {:ok, pool_ref} -> call(pool_ref, fn_name, args, opts)
-          {:error, _} = err -> err
+          {:ok, pool_ref} -> call_typed(pool_ref, fn_name, args, opts)
+          {:error, reason} -> {:infra_error, reason}
         end
     end
   end
@@ -180,17 +188,24 @@ defmodule Zigris.Pool do
   """
   @spec call(pool_ref(), String.t() | atom(), [term()], keyword()) ::
           {:ok, term()} | {:error, term()}
-  def call({:zigris_pool, _sup_pid, slot_table, size, counter}, fn_name, args, opts \\ []) do
+  def call(pool_ref, fn_name, args, opts \\ []) do
+    normalize_typed(call_typed(pool_ref, fn_name, args, opts))
+  end
+
+  @doc false
+  @spec call_typed(pool_ref(), String.t() | atom(), [term()], keyword()) ::
+          {:ok, term()} | {:zig_error, term()} | {:infra_error, term()}
+  def call_typed({:zigris_pool, _sup_pid, slot_table, size, counter}, fn_name, args, opts \\ []) do
     case resolve_handle_affinity(args) do
       {:handle_worker, worker_pid} ->
-        Session.call(worker_pid, fn_name, args, opts)
+        Session.call_typed(worker_pid, fn_name, args, opts)
 
-      {:error, _} = err ->
-        err
+      {:error, reason} ->
+        {:infra_error, reason}
 
       :none ->
         idx = rem(:atomics.add_get(counter, 1, 1), size)
-        dispatch_with_retry(slot_table, idx, size, fn_name, args, opts, 2)
+        dispatch_with_retry_typed(slot_table, idx, size, fn_name, args, opts, 2)
     end
   end
 
@@ -349,16 +364,18 @@ defmodule Zigris.Pool do
     min(max(System.schedulers_online(), 2), 8)
   end
 
-  defp dispatch_with_retry(slot_table, idx, size, fn_name, args, opts, retries) do
+  defp normalize_typed({:ok, _} = ok), do: ok
+  defp normalize_typed({:zig_error, reason}), do: {:error, reason}
+  defp normalize_typed({:infra_error, reason}), do: {:error, reason}
+
+  defp dispatch_with_retry_typed(slot_table, idx, size, fn_name, args, opts, retries) do
     case lookup_slot(slot_table, idx) do
       {:ok, worker} ->
-        try do
-          Session.call(worker, fn_name, args, opts)
-        catch
-          :exit, {:noproc, _} when retries > 0 ->
+        case Session.call_typed(worker, fn_name, args, opts) do
+          {:infra_error, :worker_not_running} when retries > 0 ->
             Process.sleep(5)
 
-            dispatch_with_retry(
+            dispatch_with_retry_typed(
               slot_table,
               rem(idx + 1, size),
               size,
@@ -368,17 +385,14 @@ defmodule Zigris.Pool do
               retries - 1
             )
 
-          :exit, {{:nodedown, _}, _} = reason ->
-            {:error, reason}
-
-          :exit, reason ->
-            {:error, {:pool_worker_exit, reason}}
+          other ->
+            other
         end
 
       :error when retries > 0 ->
         Process.sleep(5)
 
-        dispatch_with_retry(
+        dispatch_with_retry_typed(
           slot_table,
           rem(idx + 1, size),
           size,
@@ -389,7 +403,7 @@ defmodule Zigris.Pool do
         )
 
       :error ->
-        {:error, :pool_unavailable}
+        {:infra_error, :pool_unavailable}
     end
   end
 

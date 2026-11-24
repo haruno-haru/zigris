@@ -51,51 +51,91 @@ defmodule Zigris.Worker do
   end
 
   @doc false
-  def dispatch_call({:zigris_pool, _, _, _, _} = pool, fn_name, args, opts) do
-    Pool.call(pool, fn_name, args, opts)
+  def dispatch_call_typed({:zigris_pool, _, _, _, _} = pool, fn_name, args, opts) do
+    Pool.call_typed(pool, fn_name, args, opts)
   end
 
-  def dispatch_call(worker, fn_name, args, opts) do
+  def dispatch_call_typed(worker, fn_name, args, opts) do
     case is_atom(worker) and Pool.whereis(worker) do
-      {:ok, pool_ref} -> Pool.call(pool_ref, fn_name, args, opts)
-      _ -> Session.call(worker, fn_name, args, opts)
+      {:ok, pool_ref} -> Pool.call_typed(pool_ref, fn_name, args, opts)
+      _ -> Session.call_typed(worker, fn_name, args, opts)
     end
   end
 
   @doc false
-  def dispatch_zero_arg(mod, opts_fun, fn_name, target_or_opts) do
+  def dispatch_zero_arg_typed(mod, opts_fun, fn_name, target_or_opts) do
     if Keyword.keyword?(target_or_opts) do
-      Pool.call_default(mod, opts_fun, fn_name, [], target_or_opts)
+      Pool.call_default_typed(mod, opts_fun, fn_name, [], target_or_opts)
     else
-      dispatch_call(target_or_opts, fn_name, [], [])
+      dispatch_call_typed(target_or_opts, fn_name, [], [])
     end
   end
 
   @doc false
-  def dispatch_ambiguous(mod, opts_fun, fn_name, [first | rest] = all_args) do
+  def dispatch_ambiguous_typed(mod, opts_fun, fn_name, [first | rest] = all_args) do
     last = List.last(rest)
 
     cond do
       explicit_target?(first) ->
-        dispatch_call(first, fn_name, rest, [])
+        dispatch_call_typed(first, fn_name, rest, [])
 
       Keyword.keyword?(last) ->
         wire_args = Enum.slice(all_args, 0, length(all_args) - 1)
-        Pool.call_default(mod, opts_fun, fn_name, wire_args, last)
+        Pool.call_default_typed(mod, opts_fun, fn_name, wire_args, last)
 
       true ->
-        dispatch_call(first, fn_name, rest, [])
+        dispatch_call_typed(first, fn_name, rest, [])
     end
   end
 
   @doc false
+  def unwrap_direct!({:ok, value}, _fn_name), do: value
+
+  def unwrap_direct!({:zig_error, reason}, fn_name),
+    do: raise(Zigris.Error, reason: reason, function: fn_name)
+
+  def unwrap_direct!({:infra_error, err}, fn_name), do: raise_infra!(err, fn_name)
+
+  @doc false
+  def unwrap_fallible!({:ok, _} = ok, _fn_name), do: ok
+  def unwrap_fallible!({:zig_error, reason}, _fn_name), do: {:error, reason}
+  def unwrap_fallible!({:infra_error, err}, fn_name), do: raise_infra!(err, fn_name)
+
+  @doc false
+  def unwrap_fallible_void!({:ok, :ok}, _fn_name), do: :ok
+  def unwrap_fallible_void!({:zig_error, reason}, _fn_name), do: {:error, reason}
+  def unwrap_fallible_void!({:infra_error, err}, fn_name), do: raise_infra!(err, fn_name)
+
+  @doc false
   def unwrap_bang!({:ok, value}, _fn_name), do: value
 
-  def unwrap_bang!({:error, %Zigris.Crash{} = crash}, _fn_name),
-    do: raise(Zigris.CrashError, crash)
+  def unwrap_bang!({:zig_error, reason}, fn_name),
+    do: raise(Zigris.Error, reason: reason, function: fn_name)
 
-  def unwrap_bang!({:error, reason}, fn_name),
-    do: raise(Zigris.CallError, reason: reason, function: fn_name)
+  def unwrap_bang!({:infra_error, err}, fn_name), do: raise_infra!(err, fn_name)
+
+  defp raise_infra!(%Zigris.Crash{reason: :timeout_killed} = crash, fn_name) do
+    raise Zigris.TimeoutError,
+      function: crash.function || fn_name,
+      timeout_ms: crash.timeout_ms,
+      worker_restarted?: true,
+      crash: crash
+  end
+
+  defp raise_infra!({:call_timeout, timeout_ms}, fn_name) do
+    raise Zigris.TimeoutError,
+      function: fn_name,
+      timeout_ms: timeout_ms,
+      worker_restarted?: false
+  end
+
+  defp raise_infra!(%Zigris.Crash{} = crash, _fn_name) do
+    raise Zigris.CrashError, crash
+  end
+
+  defp raise_infra!(reason, fn_name) do
+    raise Zigris.CallError, reason: reason, function: fn_name
+  end
 
   defp explicit_target?(x) when is_pid(x), do: true
   defp explicit_target?({:zigris_pool, _, _, _, _}), do: true
@@ -149,6 +189,7 @@ defmodule Zigris.Worker do
   def type_to_spec_ast("shm_out", _), do: quote(do: binary())
   def type_to_spec_ast("dmabuf_fd", _), do: quote(do: Zigris.DmaBuf.t())
   def type_to_spec_ast(%{"handle" => _}, _), do: quote(do: Zigris.Handle.t())
+  def type_to_spec_ast(%{"tensor" => _}, _), do: quote(do: Zigris.Tensor.t() | struct())
 
   def type_to_spec_ast(%{"optional" => inner}, sm) do
     inner_ast = type_to_spec_ast(inner, sm)
@@ -302,6 +343,16 @@ defmodule Zigris.Worker do
 
     struct_map = Wire.normalize_struct_map(Keyword.get(opts, :structs))
     default_pool_size = Keyword.get(opts, :pool_size)
+    module_timeout = Keyword.get(opts, :timeout)
+
+    base_limits =
+      case module_timeout do
+        ms when (is_integer(ms) and ms > 0) or ms == :infinity ->
+          Keyword.put_new(Keyword.get(opts, :limits, []), :call_timeout_ms, ms)
+
+        _ ->
+          Keyword.get(opts, :limits, [])
+      end
 
     default_pool_base_opts =
       if is_integer(default_pool_size) and default_pool_size > 0,
@@ -326,7 +377,7 @@ defmodule Zigris.Worker do
 
       @zigris_build unquote(Macro.escape(build))
       @zigris_host_policy unquote(Macro.escape(host_policy))
-      @zigris_limits unquote(Macro.escape(Keyword.get(opts, :limits, [])))
+      @zigris_limits unquote(Macro.escape(base_limits))
       @zigris_profiles unquote(Macro.escape(Keyword.get(opts, :profiles, [])))
       @zigris_structs unquote(Macro.escape(struct_map))
       @zigris_default_pool_base_opts unquote(Macro.escape(default_pool_base_opts))
@@ -359,7 +410,7 @@ defmodule Zigris.Worker do
       def start_supervised(pool_opts \\ []) do
         safe_opts =
           pool_opts
-          |> Keyword.take([:name, :size, :limits, :callbacks, :structs])
+          |> Keyword.take([:name, :size, :timeout, :limits, :callbacks, :structs])
           |> Keyword.put_new(:name, __MODULE__)
 
         Zigris.Pool.start_supervised(build_runtime_opts(safe_opts))
@@ -367,13 +418,15 @@ defmodule Zigris.Worker do
 
       @spec start_link(keyword()) :: GenServer.on_start()
       def start_link(start_opts \\ []) do
-        safe_opts = Keyword.take(start_opts, [:name, :limits, :callbacks, :structs])
+        safe_opts = Keyword.take(start_opts, [:name, :timeout, :limits, :callbacks, :structs])
         Zigris.Session.start_link(build_runtime_opts(safe_opts))
       end
 
       @spec start_pool(keyword()) :: {:ok, Zigris.Pool.pool_ref()} | {:error, term()}
       def start_pool(pool_opts \\ []) do
-        safe_opts = Keyword.take(pool_opts, [:name, :size, :limits, :callbacks, :structs])
+        safe_opts =
+          Keyword.take(pool_opts, [:name, :size, :timeout, :limits, :callbacks, :structs])
+
         Zigris.Pool.start_link(build_runtime_opts(safe_opts))
       end
 
@@ -399,6 +452,12 @@ defmodule Zigris.Worker do
         ]
 
         base
+        |> then(fn acc ->
+          case Keyword.fetch(safe_opts, :timeout) do
+            {:ok, t} -> Keyword.put(acc, :timeout, t)
+            :error -> acc
+          end
+        end)
         |> then(fn acc ->
           case Keyword.fetch(safe_opts, :name) do
             {:ok, n} -> Keyword.put(acc, :name, n)
@@ -459,118 +518,188 @@ defmodule Zigris.Worker do
     arg_vars = Macro.generate_arguments(arg_count, mod)
     arg_specs = Enum.map(func["args"], &Zigris.Worker.type_to_spec_ast(&1["type"], struct_map))
     ret_spec = Zigris.Worker.type_to_spec_ast(func["return"], struct_map)
+    fallible? = Map.get(func, "fallible", false)
+    is_void? = func["return"] == "void"
+
+    {normal_ret_spec, unwrap_fn} =
+      cond do
+        not fallible? -> {ret_spec, :unwrap_direct!}
+        is_void? -> {quote(do: :ok | {:error, atom()}), :unwrap_fallible_void!}
+        true -> {quote(do: {:ok, unquote(ret_spec)} | {:error, atom()}), :unwrap_fallible!}
+      end
 
     if arg_count == 0 do
-      quote do
-        @spec unquote(fn_name)() :: {:ok, unquote(ret_spec)} | {:error, term()}
-        def unquote(fn_name)() do
-          Zigris.Pool.call_default(__MODULE__, &default_pool_opts/0, unquote(fn_str), [], [])
+      base_ast =
+        quote do
+          @spec unquote(fn_name)() :: unquote(normal_ret_spec)
+          def unquote(fn_name)() do
+            Zigris.Pool.call_default_typed(
+              __MODULE__,
+              &default_pool_opts/0,
+              unquote(fn_str),
+              [],
+              []
+            )
+            |> Zigris.Worker.unquote(unwrap_fn)(unquote(fn_str))
+          end
+
+          @spec unquote(fn_name)(GenServer.server() | Zigris.Pool.pool_ref() | keyword()) ::
+                  unquote(normal_ret_spec)
+          def unquote(fn_name)(target_or_opts) do
+            Zigris.Worker.dispatch_zero_arg_typed(
+              __MODULE__,
+              &default_pool_opts/0,
+              unquote(fn_str),
+              target_or_opts
+            )
+            |> Zigris.Worker.unquote(unwrap_fn)(unquote(fn_str))
+          end
+
+          @spec unquote(fn_name)(GenServer.server() | Zigris.Pool.pool_ref(), keyword()) ::
+                  unquote(normal_ret_spec)
+          def unquote(fn_name)(target, call_opts) when is_list(call_opts) do
+            Zigris.Worker.dispatch_call_typed(target, unquote(fn_str), [], call_opts)
+            |> Zigris.Worker.unquote(unwrap_fn)(unquote(fn_str))
+          end
         end
 
-        @spec unquote(fn_name)(GenServer.server() | Zigris.Pool.pool_ref() | keyword()) ::
-                {:ok, unquote(ret_spec)} | {:error, term()}
-        def unquote(fn_name)(target_or_opts) do
-          Zigris.Worker.dispatch_zero_arg(
-            __MODULE__,
-            &default_pool_opts/0,
-            unquote(fn_str),
-            target_or_opts
-          )
-        end
+      if fallible? do
+        bang_ast =
+          quote do
+            @spec unquote(bang_name)() :: unquote(ret_spec)
+            def unquote(bang_name)() do
+              Zigris.Pool.call_default_typed(
+                __MODULE__,
+                &default_pool_opts/0,
+                unquote(fn_str),
+                [],
+                []
+              )
+              |> Zigris.Worker.unwrap_bang!(unquote(fn_str))
+            end
 
-        @spec unquote(fn_name)(GenServer.server() | Zigris.Pool.pool_ref(), keyword()) ::
-                {:ok, unquote(ret_spec)} | {:error, term()}
-        def unquote(fn_name)(target, call_opts) when is_list(call_opts) do
-          Zigris.Worker.dispatch_call(target, unquote(fn_str), [], call_opts)
-        end
+            @spec unquote(bang_name)(GenServer.server() | Zigris.Pool.pool_ref() | keyword()) ::
+                    unquote(ret_spec)
+            def unquote(bang_name)(target_or_opts) do
+              Zigris.Worker.dispatch_zero_arg_typed(
+                __MODULE__,
+                &default_pool_opts/0,
+                unquote(fn_str),
+                target_or_opts
+              )
+              |> Zigris.Worker.unwrap_bang!(unquote(fn_str))
+            end
 
-        @spec unquote(bang_name)() :: unquote(ret_spec)
-        def unquote(bang_name)() do
-          Zigris.Worker.unwrap_bang!(unquote(fn_name)(), unquote(fn_str))
-        end
+            @spec unquote(bang_name)(GenServer.server() | Zigris.Pool.pool_ref(), keyword()) ::
+                    unquote(ret_spec)
+            def unquote(bang_name)(target, call_opts) when is_list(call_opts) do
+              Zigris.Worker.dispatch_call_typed(target, unquote(fn_str), [], call_opts)
+              |> Zigris.Worker.unwrap_bang!(unquote(fn_str))
+            end
+          end
 
-        @spec unquote(bang_name)(GenServer.server() | Zigris.Pool.pool_ref() | keyword()) ::
-                unquote(ret_spec)
-        def unquote(bang_name)(target_or_opts) do
-          Zigris.Worker.unwrap_bang!(unquote(fn_name)(target_or_opts), unquote(fn_str))
+        quote do
+          unquote(base_ast)
+          unquote(bang_ast)
         end
-
-        @spec unquote(bang_name)(GenServer.server() | Zigris.Pool.pool_ref(), keyword()) ::
-                unquote(ret_spec)
-        def unquote(bang_name)(target, call_opts) when is_list(call_opts) do
-          Zigris.Worker.unwrap_bang!(unquote(fn_name)(target, call_opts), unquote(fn_str))
-        end
+      else
+        base_ast
       end
     else
       ambig_vars = Macro.generate_arguments(arg_count + 1, mod)
 
-      quote do
-        # Arity N: zero-PID call via supervised default pool (or handle-affinity worker)
-        @spec unquote(fn_name)(unquote_splicing(arg_specs)) ::
-                {:ok, unquote(ret_spec)} | {:error, term()}
-        def unquote(fn_name)(unquote_splicing(arg_vars)) do
-          Zigris.Pool.call_default(
-            __MODULE__,
-            &default_pool_opts/0,
-            unquote(fn_str),
-            [unquote_splicing(arg_vars)],
-            []
-          )
+      base_ast =
+        quote do
+          # Arity N: zero-PID call via supervised default pool (or handle-affinity worker)
+          @spec unquote(fn_name)(unquote_splicing(arg_specs)) :: unquote(normal_ret_spec)
+          def unquote(fn_name)(unquote_splicing(arg_vars)) do
+            Zigris.Pool.call_default_typed(
+              __MODULE__,
+              &default_pool_opts/0,
+              unquote(fn_str),
+              [unquote_splicing(arg_vars)],
+              []
+            )
+            |> Zigris.Worker.unquote(unwrap_fn)(unquote(fn_str))
+          end
+
+          # Arity N + 1: either `(target, args...)` or `(args..., call_opts)`
+          def unquote(fn_name)(unquote_splicing(ambig_vars)) do
+            Zigris.Worker.dispatch_ambiguous_typed(
+              __MODULE__,
+              &default_pool_opts/0,
+              unquote(fn_str),
+              [unquote_splicing(ambig_vars)]
+            )
+            |> Zigris.Worker.unquote(unwrap_fn)(unquote(fn_str))
+          end
+
+          # Arity N + 2: explicit `(target, args..., call_opts)`
+          @spec unquote(fn_name)(
+                  GenServer.server() | Zigris.Pool.pool_ref(),
+                  unquote_splicing(arg_specs),
+                  keyword()
+                ) :: unquote(normal_ret_spec)
+          def unquote(fn_name)(target, unquote_splicing(arg_vars), call_opts)
+              when is_list(call_opts) do
+            Zigris.Worker.dispatch_call_typed(
+              target,
+              unquote(fn_str),
+              [unquote_splicing(arg_vars)],
+              call_opts
+            )
+            |> Zigris.Worker.unquote(unwrap_fn)(unquote(fn_str))
+          end
         end
 
-        # Arity N + 1: either `(target, args...)` or `(args..., call_opts)`
-        def unquote(fn_name)(unquote_splicing(ambig_vars)) do
-          Zigris.Worker.dispatch_ambiguous(
-            __MODULE__,
-            &default_pool_opts/0,
-            unquote(fn_str),
-            [unquote_splicing(ambig_vars)]
-          )
-        end
+      if fallible? do
+        bang_ast =
+          quote do
+            @spec unquote(bang_name)(unquote_splicing(arg_specs)) :: unquote(ret_spec)
+            def unquote(bang_name)(unquote_splicing(arg_vars)) do
+              Zigris.Pool.call_default_typed(
+                __MODULE__,
+                &default_pool_opts/0,
+                unquote(fn_str),
+                [unquote_splicing(arg_vars)],
+                []
+              )
+              |> Zigris.Worker.unwrap_bang!(unquote(fn_str))
+            end
 
-        # Arity N + 2: explicit `(target, args..., call_opts)`
-        @spec unquote(fn_name)(
-                GenServer.server() | Zigris.Pool.pool_ref(),
-                unquote_splicing(arg_specs),
-                keyword()
-              ) :: {:ok, unquote(ret_spec)} | {:error, term()}
-        def unquote(fn_name)(target, unquote_splicing(arg_vars), call_opts)
-            when is_list(call_opts) do
-          Zigris.Worker.dispatch_call(
-            target,
-            unquote(fn_str),
-            [unquote_splicing(arg_vars)],
-            call_opts
-          )
-        end
+            def unquote(bang_name)(unquote_splicing(ambig_vars)) do
+              Zigris.Worker.dispatch_ambiguous_typed(
+                __MODULE__,
+                &default_pool_opts/0,
+                unquote(fn_str),
+                [unquote_splicing(ambig_vars)]
+              )
+              |> Zigris.Worker.unwrap_bang!(unquote(fn_str))
+            end
 
-        @spec unquote(bang_name)(unquote_splicing(arg_specs)) :: unquote(ret_spec)
-        def unquote(bang_name)(unquote_splicing(arg_vars)) do
-          Zigris.Worker.unwrap_bang!(
-            unquote(fn_name)(unquote_splicing(arg_vars)),
-            unquote(fn_str)
-          )
-        end
+            @spec unquote(bang_name)(
+                    GenServer.server() | Zigris.Pool.pool_ref(),
+                    unquote_splicing(arg_specs),
+                    keyword()
+                  ) :: unquote(ret_spec)
+            def unquote(bang_name)(target, unquote_splicing(arg_vars), call_opts)
+                when is_list(call_opts) do
+              Zigris.Worker.dispatch_call_typed(
+                target,
+                unquote(fn_str),
+                [unquote_splicing(arg_vars)],
+                call_opts
+              )
+              |> Zigris.Worker.unwrap_bang!(unquote(fn_str))
+            end
+          end
 
-        def unquote(bang_name)(unquote_splicing(ambig_vars)) do
-          Zigris.Worker.unwrap_bang!(
-            unquote(fn_name)(unquote_splicing(ambig_vars)),
-            unquote(fn_str)
-          )
+        quote do
+          unquote(base_ast)
+          unquote(bang_ast)
         end
-
-        @spec unquote(bang_name)(
-                GenServer.server() | Zigris.Pool.pool_ref(),
-                unquote_splicing(arg_specs),
-                keyword()
-              ) :: unquote(ret_spec)
-        def unquote(bang_name)(target, unquote_splicing(arg_vars), call_opts)
-            when is_list(call_opts) do
-          Zigris.Worker.unwrap_bang!(
-            unquote(fn_name)(target, unquote_splicing(arg_vars), call_opts),
-            unquote(fn_str)
-          )
-        end
+      else
+        base_ast
       end
     end
   end

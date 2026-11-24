@@ -1,7 +1,18 @@
 defmodule Zigris.AdvancedTest do
   use ExUnit.Case, async: false
 
-  alias Zigris.{Manifest, PQC, Precompiled, Probe, Session, ShmBuf, TargetProfile, Variant}
+  alias Zigris.{
+    CallError,
+    CrashError,
+    Manifest,
+    PQC,
+    Precompiled,
+    Probe,
+    Session,
+    ShmBuf,
+    TargetProfile,
+    Variant
+  }
 
   defmodule BidiOps do
     use Zigris.Worker,
@@ -100,8 +111,24 @@ defmodule Zigris.AdvancedTest do
         {:bytes,
          fn _ ->
            w = Agent.get(worker_holder, & &1)
-           direct = BidiOps.stream_progress(w, 1)
-           indirect = Task.async(fn -> BidiOps.stream_progress(w, 1) end) |> Task.await(2_000)
+
+           direct =
+             try do
+               BidiOps.stream_progress(w, 1)
+             rescue
+               e in CallError -> {:rescued, e.reason}
+             end
+
+           indirect =
+             Task.async(fn ->
+               try do
+                 BidiOps.stream_progress(w, 1)
+               rescue
+                 e in CallError -> {:rescued, e.reason}
+               end
+             end)
+             |> Task.await(2_000)
+
            send(parent, {:reentrant_results, direct, indirect})
            "ok_guarded"
          end}
@@ -113,8 +140,8 @@ defmodule Zigris.AdvancedTest do
     try do
       assert {:ok, "ok_guarded"} == BidiOps.trigger_reentrant_cb(rw)
 
-      assert_receive {:reentrant_results, {:error, :reentrant_deadlock},
-                      {:error, :reentrant_deadlock}},
+      assert_receive {:reentrant_results, {:rescued, :reentrant_deadlock},
+                      {:rescued, :reentrant_deadlock}},
                      1_000
     after
       BidiOps.stop(rw)
@@ -128,13 +155,18 @@ defmodule Zigris.AdvancedTest do
     try do
       results =
         1..64
-        |> Task.async_stream(fn i -> PoolOps.add!(pool, i, i * 2) end, max_concurrency: 16)
+        |> Task.async_stream(fn i -> PoolOps.add(pool, i, i * 2) end, max_concurrency: 16)
         |> Enum.map(fn {:ok, v} -> v end)
 
       assert results == Enum.map(1..64, &(&1 * 3))
 
       # Trigger native OS worker panic in one slot
-      assert {:error, %Zigris.Crash{reason: :panic}} = PoolOps.boom_oob(pool, 99)
+      crash_err =
+        assert_raise CrashError, fn ->
+          PoolOps.boom_oob(pool, 99)
+        end
+
+      assert crash_err.crash.reason == :panic
 
       # Hard-kill one Session GenServer process so Supervisor restarts it with a brand-new PID!
       [{_id, doomed_pid, :worker, _} | _] = Supervisor.which_children(sup_pid)
@@ -146,7 +178,7 @@ defmodule Zigris.AdvancedTest do
       # Every single slot (including the restarted Session with its new PID) must succeed cleanly!
       post_results =
         1..32
-        |> Task.async_stream(fn i -> PoolOps.add!(pool, i, 10) end, max_concurrency: 8)
+        |> Task.async_stream(fn i -> PoolOps.add(pool, i, 10) end, max_concurrency: 8)
         |> Enum.map(fn {:ok, v} -> v end)
 
       assert post_results == Enum.map(1..32, &(&1 + 10))
@@ -375,19 +407,23 @@ defmodule Zigris.AdvancedTest do
 
       try do
         t0 = System.monotonic_time(:microsecond)
-        assert {:ok, ^expected_sum} = ShmOps.checksum_shm(worker, shm)
+        assert expected_sum == ShmOps.checksum_shm(worker, shm)
         dt = System.monotonic_time(:microsecond) - t0
         IO.puts("\n  [Zigris ShmBuf] 4 MiB zero-copy checksum: #{dt} us (sealed=#{shm.sealed})")
 
         # Two-phase encoding check: invalid 2nd argument MUST NOT orphan an FD on the sideband!
-        assert {:error, {:invalid_argument_type, expected: :u8, got: 999}} =
-                 ShmOps.xor_shm(worker, shm, 999)
+        arg_err =
+          assert_raise CallError, fn ->
+            ShmOps.xor_shm(worker, shm, 999)
+          end
+
+        assert {:invalid_argument_type, expected: :u8, got: 999} == arg_err.reason
 
         # Next SHM call must succeed immediately with exact tag sync!
-        assert {:ok, ^expected_sum} = ShmOps.checksum_shm(worker, shm)
+        assert expected_sum == ShmOps.checksum_shm(worker, shm)
 
         # Adversarial tamper attack: worker tries ftruncate(fd, 0) AND mmap(PROT_WRITE)
-        assert {:ok, 0} == ShmOps.attempt_shm_tamper(worker, shm)
+        assert 0 == ShmOps.attempt_shm_tamper(worker, shm)
 
         # Round-trip transform returning ShmOut (0-copy sealed memfd on Linux, safe inline on macOS)
         small = <<0xAA, 0x55, 0x0F, 0xF0>>
@@ -398,7 +434,7 @@ defmodule Zigris.AdvancedTest do
           assert {:error, :intentional_error} == ShmOps.alloc_then_error(worker, 65_536)
         end
 
-        assert {:ok, ^expected_sum} = ShmOps.checksum_shm(worker, shm)
+        assert expected_sum == ShmOps.checksum_shm(worker, shm)
       after
         ShmBuf.close(shm)
       end
@@ -427,7 +463,7 @@ defmodule Zigris.AdvancedTest do
 
             try do
               {:ok, port} = :inet.port(lsock)
-              {:ok, connected?} = SandboxOps.try_tcp_connect_loopback(worker, port)
+              connected? = SandboxOps.try_tcp_connect_loopback(worker, port)
 
               IO.puts(
                 "\n  [Zigris Landlock] /etc/passwd open=false, loopback TCP connect=#{connected?}"

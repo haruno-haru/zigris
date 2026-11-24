@@ -9,6 +9,7 @@ pub const max_frame_bytes: u32 = 64 * 1024 * 1024;
 pub const max_slice_elements: u32 = 16 * 1024 * 1024;
 pub const max_nesting_depth: usize = 32;
 pub const auto_shm_threshold: usize = 64 * 1024;
+pub const max_tensor_rank: usize = 8;
 
 pub const Direction = enum {
     input,
@@ -253,6 +254,37 @@ pub fn isDmaBufFd(comptime T: type) bool {
     return T == shm.DmaBufFd;
 }
 
+pub fn isTensorElemType(comptime T: type) bool {
+    return switch (T) {
+        u8, u16, u32, u64, i8, i16, i32, i64, f16, f32, f64 => true,
+        else => false,
+    };
+}
+
+pub fn tensorDtypeName(comptime T: type) []const u8 {
+    return switch (T) {
+        u8 => "u8",
+        u16 => "u16",
+        u32 => "u32",
+        u64 => "u64",
+        i8 => "i8",
+        i16 => "i16",
+        i32 => "i32",
+        i64 => "i64",
+        f16 => "f16",
+        f32 => "f32",
+        f64 => "f64",
+        else => unreachable,
+    };
+}
+
+pub fn isTensorType(comptime T: type) bool {
+    return switch (@typeInfo(T)) {
+        .@"struct" => @hasDecl(T, "__zigris_tensor_marker") and T.__zigris_tensor_marker,
+        else => false,
+    };
+}
+
 /// Request-scoped tracker for mapped ShmSlice / transparent auto-SHM inputs,
 /// incoming DMA-BUF fds, and allocated ShmOut memfds so every mapping and FD
 /// is deterministically released even when a user function returns an error.
@@ -343,7 +375,7 @@ pub fn typeContainsShmInput(
 ) bool {
     comptime {
         if (isHandleFn(T) or isResourceFn(T) or isManagedResourcePtr(T, resource_types)) return false;
-        if (isShmSlice(T) or isDmaBufFd(T)) return true;
+        if (isShmSlice(T) or isDmaBufFd(T) or isTensorType(T)) return true;
         if (isShmOut(T)) return false;
         return switch (@typeInfo(T)) {
             .pointer => |ptr| ptr.child == u8 or
@@ -371,6 +403,7 @@ pub fn minWireBytes(
         if (isShmSlice(T)) return 16; // tag: u64 + len: u64
         if (isShmOut(T)) return 5; // mode: u8 + len: u32
         if (isDmaBufFd(T)) return 8; // tag: u64
+        if (isTensorType(T)) return 6; // rank: u8 + mode: u8 + byte_len: u32
         return switch (@typeInfo(T)) {
             .void => 0,
             .bool => 1,
@@ -469,6 +502,16 @@ fn validateWireTypeInner(
     if (isDmaBufFd(T)) {
         if (!allow_shm or dir != .input) {
             @compileError("Zigris `DmaBufFd` is only valid as an RPC input parameter.");
+        }
+        return;
+    }
+
+    if (isTensorType(T)) {
+        if (comptime builtin.cpu.arch.endian() != .little) {
+            @compileError("Zigris `Tensor(T)` currently requires a little-endian target architecture.");
+        }
+        if (!isTensorElemType(T.ElemType)) {
+            @compileError("Unsupported Zigris Tensor element type: '" ++ @typeName(T.ElemType) ++ "'");
         }
         return;
     }
@@ -600,6 +643,75 @@ pub fn decodeValue(
             };
         }
         return .{ .fd = got.fd };
+    }
+    if (comptime isTensorType(T)) {
+        const Elem = T.ElemType;
+        const rank = try reader.readInt(u8);
+        if (rank > max_tensor_rank) return error.InvalidWireData;
+
+        var dims: [max_tensor_rank]u64 = @splat(0);
+        var elem_count: usize = 1;
+        var i: usize = 0;
+        while (i < rank) : (i += 1) {
+            const d = try reader.readInt(u64);
+            dims[i] = d;
+            const d_usize = std.math.cast(usize, d) orelse return error.InvalidWireData;
+            elem_count = std.math.mul(usize, elem_count, d_usize) catch return error.InvalidWireData;
+        }
+        const expected_bytes = std.math.mul(usize, elem_count, @sizeOf(Elem)) catch return error.FrameTooLarge;
+
+        const mode = try reader.readInt(u8);
+        if (mode == 0) {
+            const byte_len = try reader.readInt(u32);
+            if (byte_len != expected_bytes) return error.InvalidWireData;
+            const raw = try reader.readBytes(byte_len);
+            if (elem_count == 0) {
+                return .{ .data = &.{}, .dims = dims, .rank = rank };
+            }
+            if (comptime @alignOf(Elem) == 1) {
+                return .{
+                    .data = @as([*]const Elem, @ptrCast(raw.ptr))[0..elem_count],
+                    .dims = dims,
+                    .rank = rank,
+                };
+            } else {
+                const aligned = try arena.alloc(Elem, elem_count);
+                @memcpy(std.mem.sliceAsBytes(aligned), raw);
+                return .{ .data = aligned, .dims = dims, .rank = rank };
+            }
+        } else if (mode == 1) {
+            const expected_tag = try reader.readInt(u64);
+            const byte_len = try reader.readInt(u64);
+            if (byte_len > shm.max_shm_bytes or byte_len != expected_bytes) return error.FdRecvFailed;
+            const got = try shm.Sideband.recvFd();
+            if (got.tag != expected_tag) {
+                shm.Sideband.closeFd(got.fd);
+                return error.FdRecvFailed;
+            }
+            var mapped = shm.Sideband.mapReadOnly(got.fd, @intCast(byte_len)) catch |err| {
+                shm.Sideband.closeFd(got.fd);
+                return err;
+            };
+            if (shm_cleanup) |cl| {
+                cl.trackSlice(mapped) catch |err| {
+                    shm.Sideband.releaseReadOnly(&mapped);
+                    return err;
+                };
+            }
+            if (elem_count == 0) {
+                return .{ .data = &.{}, .dims = dims, .rank = rank };
+            }
+            if (@intFromPtr(mapped.bytes.ptr) % @alignOf(Elem) != 0) {
+                return error.InvalidWireData;
+            }
+            return .{
+                .data = @as([*]const Elem, @ptrCast(@alignCast(mapped.bytes.ptr)))[0..elem_count],
+                .dims = dims,
+                .rank = rank,
+            };
+        } else {
+            return error.InvalidWireData;
+        }
     }
 
     return switch (@typeInfo(T)) {
@@ -766,6 +878,48 @@ pub fn encodeValue(
             try writer.writeInt(u32, @intCast(mutable.bytes.len));
             try writer.writeSlice(mutable.bytes);
         }
+        return;
+    }
+    if (comptime isTensorType(T)) {
+        if (val.rank > max_tensor_rank) return error.InvalidTensorShape;
+        var elem_count: usize = 1;
+        var i: usize = 0;
+        while (i < val.rank) : (i += 1) {
+            const d_usize = std.math.cast(usize, val.dims[i]) orelse return error.InvalidTensorShape;
+            elem_count = std.math.mul(usize, elem_count, d_usize) catch return error.InvalidTensorShape;
+        }
+        if (elem_count != val.data.len) return error.InvalidTensorShape;
+
+        try writer.writeInt(u8, val.rank);
+        i = 0;
+        while (i < val.rank) : (i += 1) {
+            try writer.writeInt(u64, val.dims[i]);
+        }
+
+        const raw_bytes = std.mem.sliceAsBytes(val.data);
+        if (builtin.os.tag == .linux and raw_bytes.len >= auto_shm_threshold and shm.Sideband.isConnected()) {
+            if (shm.Sideband.allocOutput(raw_bytes.len, arena)) |allocated| {
+                var mutable = allocated;
+                if (mutable.fd >= 0) {
+                    @memcpy(mutable.bytes, raw_bytes);
+                    shm_out_seq.* +%= 1;
+                    if (shm_out_seq.* == 0) shm_out_seq.* = 1;
+                    const tag: u64 = (@as(u64, req_id) << 32) | @as(u64, @truncate(shm_out_seq.*));
+                    if (try shm.Sideband.sealAndSendOutput(&mutable, tag)) {
+                        sent_sideband.* = true;
+                        try writer.writeInt(u8, 1);
+                        try writer.writeInt(u64, tag);
+                        try writer.writeInt(u64, @intCast(raw_bytes.len));
+                        return;
+                    }
+                }
+            } else |_| {}
+        }
+
+        if (raw_bytes.len > std.math.maxInt(u32)) return error.FrameTooLarge;
+        try writer.writeInt(u8, 0);
+        try writer.writeInt(u32, @intCast(raw_bytes.len));
+        try writer.writeSlice(raw_bytes);
         return;
     }
 
@@ -973,6 +1127,7 @@ pub fn comptimeTypeJson(
         if (isShmSlice(T)) return "\"shm_slice\"";
         if (isShmOut(T)) return "\"shm_out\"";
         if (isDmaBufFd(T)) return "\"dmabuf_fd\"";
+        if (isTensorType(T)) return "{\"tensor\":" ++ jsonEscapeComptime(tensorDtypeName(T.ElemType)) ++ "}";
         return switch (@typeInfo(T)) {
             .void => "\"void\"",
             .bool => "\"bool\"",
@@ -1008,13 +1163,17 @@ pub fn comptimeTypeJson(
     }
 }
 
-pub fn writeFrameHandle(handle: os.IoHandle, frame_type: FrameType, req_id: u32, payload: []const u8) bool {
+pub fn writeFrameHandleFlags(handle: os.IoHandle, frame_type: FrameType, flags: u8, req_id: u32, payload: []const u8) bool {
     if (payload.len > max_frame_bytes) return false;
     const hdr = (FrameHeader{
         .frame_type = @intFromEnum(frame_type),
-        .flags = 0,
+        .flags = flags,
         .req_id = req_id,
         .payload_len = @intCast(payload.len),
     }).encode();
     return os.writeScatter(handle, &hdr, payload);
+}
+
+pub fn writeFrameHandle(handle: os.IoHandle, frame_type: FrameType, req_id: u32, payload: []const u8) bool {
+    return writeFrameHandleFlags(handle, frame_type, 0, req_id, payload);
 }

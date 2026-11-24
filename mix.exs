@@ -28,7 +28,9 @@ defmodule Zigris.MixProject do
   end
 
   defp deps do
-    []
+    [
+      {:nx, ">= 0.9.0", optional: true}
+    ]
   end
 
   defp description do

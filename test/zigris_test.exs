@@ -1,7 +1,18 @@
 defmodule ZigrisTest do
   use ExUnit.Case, async: false
 
-  alias Zigris.{CallError, Compiler, Crash, CrashError, Handle, Manifest, Policy, Session, Wire}
+  alias Zigris.{
+    CallError,
+    Compiler,
+    CrashError,
+    Error,
+    Handle,
+    Manifest,
+    Policy,
+    Session,
+    TimeoutError,
+    Wire
+  }
 
   defmodule ImageOps do
     use Zigris.Worker,
@@ -47,23 +58,28 @@ defmodule ZigrisTest do
     {:ok, worker} = ImageOps.start_link()
 
     try do
-      assert {:ok, 42} == ImageOps.add(worker, 19, 23)
-      assert 100 == ImageOps.add!(worker, 40, 60)
+      assert 42 == ImageOps.add(worker, 19, 23)
+      assert 100 == ImageOps.add(worker, 40, 60)
+      refute function_exported?(ImageOps, :add!, 2)
 
       # Bulk little-endian numeric slice fast path
-      {:ok, total} = ImageOps.sum_f32_slice(worker, [1.5, 2.5, 3.0, 4.0])
+      total = ImageOps.sum_f32_slice(worker, [1.5, 2.5, 3.0, 4.0])
       assert_in_delta total, 11.0, 1.0e-5
 
       # Optionals
-      assert {:ok, 14} == ImageOps.maybe_double(worker, 7)
-      assert {:ok, nil} == ImageOps.maybe_double(worker, nil)
+      assert 14 == ImageOps.maybe_double(worker, 7)
+      assert nil == ImageOps.maybe_double(worker, nil)
 
       # Error union mapped cleanly to Elixir snake_case atom
       assert {:error, :invalid_gain} == ImageOps.create_filter(worker, -1.0, :bilinear)
 
-      assert_raise CallError, ~r/invalid_gain/, fn ->
-        ImageOps.create_filter!(worker, 0.0, :nearest)
-      end
+      err =
+        assert_raise Error, ~r/invalid_gain/, fn ->
+          ImageOps.create_filter!(worker, 0.0, :nearest)
+        end
+
+      assert err.reason == :invalid_gain
+      assert err.function == "create_filter"
 
       # Persistent handle using ctx.allocator + deinit(alloc) (survives across multiple RPC calls!)
       {:ok, %Handle{type: "BufHandle"} = bh} =
@@ -107,7 +123,7 @@ defmodule ZigrisTest do
       send(owner, :die)
       assert_receive {:DOWN, ^ref, :process, ^owner, :normal}, 2_000
 
-      assert {:ok, 3} == ImageOps.add(worker, 1, 2)
+      assert 3 == ImageOps.add(worker, 1, 2)
       assert {:ok, %{active_handles: 0}} = ImageOps.stats(worker)
     after
       ImageOps.stop(worker)
@@ -119,7 +135,7 @@ defmodule ZigrisTest do
 
     try do
       for i <- 1..20 do
-        assert {:ok, i + 1} == ImageOps.rogue_printf(worker, i)
+        assert i + 1 == ImageOps.rogue_printf(worker, i)
       end
 
       {:ok, live_manifest} = ImageOps.describe(worker)
@@ -134,35 +150,42 @@ defmodule ZigrisTest do
 
     try do
       {:ok, old_handle} = ImageOps.create_filter(worker, 1.0, :nearest)
-      {:ok, _} = ImageOps.rogue_printf(worker, 777)
+      _ = ImageOps.rogue_printf(worker, 777)
 
-      assert {:error, %Crash{} = crash} = ImageOps.boom_oob(worker, 99)
+      err =
+        assert_raise CrashError, fn ->
+          ImageOps.boom_oob(worker, 99)
+        end
+
+      crash = err.crash
       assert crash.reason == :panic
       assert crash.function == "boom_oob"
       assert crash.message =~ "index out of bounds"
       assert crash.location =~ "image_ops.zig:"
       assert crash.stderr_tail =~ "DIRTY_C_STDOUT_VALUE=777"
+      assert err.message =~ "image_ops.zig:"
 
-      # Stale handle from crashed OS generation rejected immediately
-      assert {:error, :stale_handle} == ImageOps.filter_calls(worker, old_handle)
-      assert {:ok, 99} == ImageOps.add(worker, 44, 55)
+      # Stale handle from crashed OS generation rejected immediately (infra CallError)
+      stale_err =
+        assert_raise CallError, fn ->
+          ImageOps.filter_calls(worker, old_handle)
+        end
+
+      assert stale_err.reason == :stale_handle
+      assert 99 == ImageOps.add(worker, 44, 55)
 
       # Raw non-UTF-8 bytes in stderr must NOT corrupt JSON crash report!
-      assert {:error, %Crash{} = utf8_crash} = ImageOps.boom_non_utf8(worker)
+      utf8_err =
+        assert_raise CrashError, fn ->
+          ImageOps.boom_non_utf8(worker)
+        end
+
+      utf8_crash = utf8_err.crash
       assert utf8_crash.reason == :panic
       assert utf8_crash.message == "non_utf8_panic_test"
       assert utf8_crash.stderr_tail =~ "OK!"
       assert String.valid?(utf8_crash.stderr_tail)
-
-      # Bang variant raises Zigris.CrashError
-      err =
-        assert_raise CrashError, fn ->
-          ImageOps.boom_oob!(worker, 123)
-        end
-
-      assert err.crash.reason == :panic
-      assert err.message =~ "image_ops.zig:"
-      assert {:ok, 7} == ImageOps.add(worker, 3, 4)
+      assert 7 == ImageOps.add(worker, 3, 4)
     after
       ImageOps.stop(worker)
     end
@@ -172,7 +195,12 @@ defmodule ZigrisTest do
     {:ok, worker} = ImageOps.start_link()
 
     try do
-      assert {:error, %Crash{} = crash} = ImageOps.boom_segv(worker, 0x18)
+      err =
+        assert_raise CrashError, fn ->
+          ImageOps.boom_segv(worker, 0x18)
+        end
+
+      crash = err.crash
       assert crash.reason == :signal
       assert crash.signal in ["SIGSEGV", "SIGBUS"]
       assert crash.fault_addr == "0x18"
@@ -180,7 +208,7 @@ defmodule ZigrisTest do
       assert crash.stderr_tail =~ "ABOUT_TO_SEGFAULT_AT_OFFSET=24"
       assert crash.stacktrace != []
 
-      assert {:ok, 12} == ImageOps.add(worker, 5, 7)
+      assert 12 == ImageOps.add(worker, 5, 7)
     after
       ImageOps.stop(worker)
     end
@@ -200,11 +228,17 @@ defmodule ZigrisTest do
     {:ok, worker} = ImageOps.start_link()
 
     try do
-      assert {:error, %Crash{reason: :timeout_killed, function: "hang_forever"}} =
-               ImageOps.hang_forever(worker, timeout: 150)
+      err =
+        assert_raise TimeoutError, fn ->
+          ImageOps.hang_forever(worker, timeout: 150)
+        end
+
+      assert err.function == "hang_forever"
+      assert err.timeout_ms == 150
+      assert err.worker_restarted? == true
 
       # Respawned worker immediately serves new requests cleanly
-      assert {:ok, 15} == ImageOps.add(worker, 7, 8)
+      assert 15 == ImageOps.add(worker, 7, 8)
     after
       ImageOps.stop(worker)
     end
@@ -259,14 +293,18 @@ defmodule ZigrisTest do
     {:ok, worker} = ImageOps.start_link()
 
     try do
-      assert {:ok, :nan} == ImageOps.echo_f64(worker, :nan)
-      assert {:ok, :infinity} == ImageOps.echo_f64(worker, :infinity)
-      assert {:ok, :neg_infinity} == ImageOps.echo_f64(worker, :neg_infinity)
+      assert :nan == ImageOps.echo_f64(worker, :nan)
+      assert :infinity == ImageOps.echo_f64(worker, :infinity)
+      assert :neg_infinity == ImageOps.echo_f64(worker, :neg_infinity)
 
-      assert {:error, {:float_overflow, :f64, _}} =
-               ImageOps.echo_f64(worker, Integer.pow(10, 400))
+      ovf_err =
+        assert_raise CallError, fn ->
+          ImageOps.echo_f64(worker, Integer.pow(10, 400))
+        end
 
-      assert {:ok, 2} == ImageOps.add(worker, 1, 1)
+      assert {:float_overflow, :f64, _} = ovf_err.reason
+
+      assert 2 == ImageOps.add(worker, 1, 1)
     after
       ImageOps.stop(worker)
     end
@@ -293,9 +331,15 @@ defmodule ZigrisTest do
     {:ok, breaker_worker} = ImageOps.start_link(limits: [max_crashes: {2, :minute}])
 
     try do
-      assert {:error, %Crash{reason: :panic}} = ImageOps.boom_oob(breaker_worker, 99)
-      assert {:error, %Crash{reason: :panic}} = ImageOps.boom_oob(breaker_worker, 99)
-      assert {:error, :circuit_breaker_open} = ImageOps.add(breaker_worker, 1, 2)
+      assert_raise CrashError, fn -> ImageOps.boom_oob(breaker_worker, 99) end
+      assert_raise CrashError, fn -> ImageOps.boom_oob(breaker_worker, 99) end
+
+      cb_err =
+        assert_raise CallError, fn ->
+          ImageOps.add(breaker_worker, 1, 2)
+        end
+
+      assert cb_err.reason == :circuit_breaker_open
     after
       ImageOps.stop(breaker_worker)
     end
@@ -332,13 +376,13 @@ defmodule ZigrisTest do
 
     try do
       # Warmup
-      for _ <- 1..50, do: {:ok, _} = ImageOps.add(worker, 1, 2)
+      for _ <- 1..50, do: 3 = ImageOps.add(worker, 1, 2)
 
       # Measure 1,000 back-to-back RPC calls
       t0 = System.monotonic_time(:microsecond)
 
       for i <- 1..1_000 do
-        {:ok, _} = ImageOps.add(worker, i, 1)
+        _ = ImageOps.add(worker, i, 1)
       end
 
       elapsed_us = System.monotonic_time(:microsecond) - t0

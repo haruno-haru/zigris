@@ -3,6 +3,7 @@
 /deps/
 /doc/
 /.fetch
+/mix.lock
 erl_crash.dump
 *.ez
 *.beam
