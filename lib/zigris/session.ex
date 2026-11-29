@@ -1239,12 +1239,16 @@ defmodule Zigris.Session do
 
     case ShmNif.ensure_loaded() do
       :ok ->
-        case ShmNif.sideband_listen() do
-          {:ok, listen_sock, env_spec} ->
-            {:ok, listen_sock, [{~c"ZIGRIS_FD_SOCK", String.to_charlist(env_spec)} | base_env]}
+        try do
+          case ShmNif.sideband_listen() do
+            {:ok, listen_sock, env_spec} ->
+              {:ok, listen_sock, [{~c"ZIGRIS_FD_SOCK", String.to_charlist(env_spec)} | base_env]}
 
-          {:error, _} ->
-            {:ok, nil, base_env}
+            {:error, _} ->
+              {:ok, nil, base_env}
+          end
+        rescue
+          ErlangError -> {:ok, nil, base_env}
         end
 
       {:error, _} ->

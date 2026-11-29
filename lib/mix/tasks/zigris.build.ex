@@ -1,47 +1,63 @@
 defmodule Mix.Tasks.Zigris.Build do
-  @shortdoc "Cross-compiles Zigris workers for configured target profiles"
+  @shortdoc "Cross-compiles and optionally PQC-signs Zigris workers for configured target profiles"
   @moduledoc """
-  Compiles a Zig worker source file for one or more named target/CPU profiles
-  configured under `config :zigris, :profiles` into `priv/zigris/workers/`.
+  Compiles a Zig worker source file or `Zigris.Worker` module for one or more
+  named target/CPU profiles configured under `config :zigris, :profiles` into
+  `priv/zigris/workers/`, optionally signing every variant with a CNSA 2.0 PQC
+  keypair (`:mldsa87` / `:slh_dsa_*`).
 
   ## Usage
 
-      mix zigris.build zig/image_ops.zig --profiles orangepi_zero3w,arm64_portable --out priv/zigris/workers/image_ops
+      mix zigris.build zig/image_ops.zig --profiles orangepi_zero3w,arm64_portable --sign priv/zigris/keys/signing.key.json
+      mix zigris.build MyApp.Vision --profiles orangepi_zero3w --optimize release_fast --sign priv/zigris/keys/signing.key.json
   """
 
   use Mix.Task
 
-  alias Zigris.Precompiled
+  alias Zigris.{PQC, Precompiled}
 
   @impl true
   def run(args) do
     {opts, pos, _} =
       OptionParser.parse(args,
-        strict: [profiles: :string, out: :string, optimize: :string, force: :boolean]
+        strict: [
+          profiles: :string,
+          out: :string,
+          optimize: :string,
+          sign: :string,
+          force: :boolean
+        ]
       )
 
-    zig_path =
+    target_arg =
       case pos do
-        [path] ->
-          path
+        [arg] ->
+          arg
 
         _ ->
-          Mix.raise("Usage: mix zigris.build <path/to/worker.zig> --profiles p1,p2 [--out dir]")
+          Mix.raise(
+            "Usage: mix zigris.build <path/to/worker.zig | ModuleName> [--profiles p1,p2] [--out dir] [--sign key.json]"
+          )
       end
+
+    {zig_path, default_subdir, default_profiles} = resolve_target_arg!(target_arg)
 
     profile_names =
       case opts[:profiles] do
         nil ->
-          Mix.raise(
-            "--profiles is required (comma-separated keys from config :zigris, :profiles)"
-          )
+          if default_profiles == [] do
+            Mix.raise(
+              "--profiles is required (comma-separated keys from config :zigris, :profiles)"
+            )
+          else
+            default_profiles
+          end
 
         str ->
           str |> String.split(",", trim: true) |> Enum.map(&String.to_atom/1)
       end
 
-    out_dir =
-      opts[:out] || Path.join(["priv", "zigris", "workers", Path.basename(zig_path, ".zig")])
+    out_dir = opts[:out] || Path.join(["priv", "zigris", "workers", default_subdir])
 
     optimize =
       case opts[:optimize] do
@@ -53,20 +69,74 @@ defmodule Mix.Tasks.Zigris.Build do
         other -> Mix.raise("Invalid --optimize mode: #{other}")
       end
 
+    pqc_keypair =
+      case opts[:sign] do
+        nil ->
+          nil
+
+        key_path ->
+          case PQC.load_keypair(key_path) do
+            {:ok, kp} ->
+              kp
+
+            {:error, reason} ->
+              Mix.raise("Failed to load PQC signing key #{key_path}: #{inspect(reason)}")
+          end
+      end
+
     case Precompiled.build_variants(zig_path, profile_names,
            output_dir: out_dir,
            optimize: optimize,
+           pqc_keypair: pqc_keypair,
            force: opts[:force] == true
          ) do
       {:ok, builds} ->
         for b <- builds do
+          sig_note =
+            if b.pqc_signature != nil,
+              do: ", pqc=#{b.pqc_signature.alg}:#{binary_part(b.pqc_signature.key_id, 0, 12)}",
+              else: ""
+
           Mix.shell().info(
-            "Built #{b.profile}: #{b.binary_path} (target=#{b.target}, abi=#{binary_part(b.manifest.abi_hash, 0, 12)})"
+            "Built #{b.profile}: #{b.binary_path} (target=#{b.target}, abi=#{binary_part(b.manifest.abi_hash, 0, 12)}#{sig_note})"
           )
         end
 
       {:error, reason} ->
         Mix.raise("Zigris build failed: #{inspect(reason)}")
+    end
+  end
+
+  defp resolve_target_arg!(arg) do
+    if File.regular?(arg) or String.ends_with?(arg, ".zig") do
+      {arg, Path.basename(arg, ".zig"), []}
+    else
+      Mix.Task.run("compile")
+      mod = Module.concat([arg])
+
+      case Code.ensure_loaded(mod) do
+        {:module, ^mod} ->
+          if function_exported?(mod, :__zigris_build__, 0) do
+            build = mod.__zigris_build__()
+
+            subdir =
+              if function_exported?(mod, :__zigris_bundle_subdir__, 0),
+                do: mod.__zigris_bundle_subdir__(),
+                else: mod |> Module.split() |> List.last() |> Macro.underscore()
+
+            profiles =
+              if function_exported?(mod, :__zigris_profiles__, 0),
+                do: mod.__zigris_profiles__(),
+                else: []
+
+            {build.source_path, subdir, profiles}
+          else
+            Mix.raise("#{inspect(mod)} is not a Zigris.Worker module")
+          end
+
+        {:error, reason} ->
+          Mix.raise("Could not find file or load module #{inspect(arg)}: #{inspect(reason)}")
+      end
     end
   end
 end

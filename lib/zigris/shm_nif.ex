@@ -9,7 +9,9 @@ defmodule Zigris.ShmNif do
   """
   @spec ensure_loaded(keyword()) :: :ok | {:error, term()}
   def ensure_loaded(opts \\ []) do
-    if :persistent_term.get({__MODULE__, :loaded}, false) do
+    cur_md5 = __MODULE__.module_info(:md5)
+
+    if :persistent_term.get({__MODULE__, :loaded_md5}, nil) == cur_md5 do
       :ok
     else
       case :os.type() do
@@ -17,7 +19,7 @@ defmodule Zigris.ShmNif do
           with {:ok, so_path} <- ensure_compiled(opts),
                load_path = String.replace_suffix(so_path, ".so", ""),
                :ok <- do_load(load_path) do
-            :persistent_term.put({__MODULE__, :loaded}, true)
+            :persistent_term.put({__MODULE__, :loaded_md5}, cur_md5)
             :ok
           end
 
@@ -36,12 +38,18 @@ defmodule Zigris.ShmNif do
   end
 
   defp ensure_compiled(opts) do
+    priv_so =
+      case safe_priv_dir() do
+        nil -> nil
+        priv -> Path.join(priv, "zigris_shm_nif.so")
+      end
+
     cond do
       is_binary(opts[:so_path]) and File.regular?(opts[:so_path]) ->
         {:ok, opts[:so_path]}
 
-      File.regular?(Path.join([Application.app_dir(:zigris, "priv"), "zigris_shm_nif.so"])) ->
-        {:ok, Path.join([Application.app_dir(:zigris, "priv"), "zigris_shm_nif.so"])}
+      is_binary(priv_so) and File.regular?(priv_so) ->
+        {:ok, priv_so}
 
       true ->
         compile_with_zig_cc(opts)
@@ -118,12 +126,23 @@ defmodule Zigris.ShmNif do
   end
 
   defp find_c_src do
-    candidates = [
-      Path.expand("../../c_src/zigris_shm_nif.c", __DIR__),
-      Path.join([Application.app_dir(:zigris, "priv"), "c_src", "zigris_shm_nif.c"])
-    ]
+    priv_c =
+      case safe_priv_dir() do
+        nil -> nil
+        priv -> Path.join([priv, "c_src", "zigris_shm_nif.c"])
+      end
 
-    Enum.find(candidates, &File.regular?/1)
+    [Path.expand("../../c_src/zigris_shm_nif.c", __DIR__), priv_c]
+    |> Enum.reject(&is_nil/1)
+    |> Enum.find(&File.regular?/1)
+  end
+
+  defp safe_priv_dir do
+    try do
+      Application.app_dir(:zigris, "priv")
+    rescue
+      ArgumentError -> nil
+    end
   end
 
   # NIF stubs

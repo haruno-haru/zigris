@@ -221,6 +221,128 @@ defmodule Zigris.PQC do
   def decode_envelope(json) when is_binary(json), do: {:error, :envelope_too_large}
   def decode_envelope(_), do: {:error, :invalid_signature_envelope}
 
+  @doc """
+  Extracts the public verification entry (`%{alg, key_id, public_key}`) from a keypair.
+  """
+  @spec public_key_entry(keypair() | map()) :: %{
+          alg: alg(),
+          key_id: String.t(),
+          public_key: binary()
+        }
+  def public_key_entry(%{alg: alg, public_key: pub} = kp) when is_atom(alg) and is_binary(pub) do
+    %{alg: alg, key_id: Map.get(kp, :key_id) || key_fingerprint(alg, pub), public_key: pub}
+  end
+
+  @doc """
+  Encodes a PQC keypair (public + private key) into a portable JSON string.
+  Store the resulting file with strict `0600` permissions on build/CI hosts only.
+  """
+  @spec encode_keypair(keypair()) :: String.t()
+  def encode_keypair(%{alg: alg, key_id: kid, public_key: pub, private_key: priv}) do
+    JSON.encode!(%{
+      "version" => 1,
+      "kind" => "zigris_pqc_keypair",
+      "alg" => Atom.to_string(alg),
+      "key_id" => kid,
+      "public_key_b64" => Base.encode64(pub),
+      "private_key_b64" => Base.encode64(priv)
+    })
+  end
+
+  @doc """
+  Decodes a JSON-encoded PQC keypair safely (validates algorithm and key_id fingerprint).
+  """
+  @spec decode_keypair(String.t()) :: {:ok, keypair()} | {:error, term()}
+  def decode_keypair(json) when is_binary(json) and byte_size(json) <= @max_envelope_bytes do
+    with {:ok,
+          %{
+            "version" => 1,
+            "kind" => "zigris_pqc_keypair",
+            "alg" => alg_str,
+            "key_id" => kid,
+            "public_key_b64" => pub_b64,
+            "private_key_b64" => priv_b64
+          }} <- JSON.decode(json),
+         true <- is_binary(kid) and is_binary(pub_b64) and is_binary(priv_b64),
+         {:ok, alg} <- parse_alg(alg_str),
+         {:ok, pub} <- Base.decode64(pub_b64),
+         {:ok, priv} <- Base.decode64(priv_b64),
+         true <- key_fingerprint(alg, pub) == kid do
+      {:ok, %{alg: alg, key_id: kid, public_key: pub, private_key: priv}}
+    else
+      _ -> {:error, :invalid_pqc_keypair}
+    end
+  end
+
+  def decode_keypair(_), do: {:error, :invalid_pqc_keypair}
+
+  @doc """
+  Loads and validates a JSON-encoded PQC keypair file from disk.
+  """
+  @spec load_keypair(String.t()) :: {:ok, keypair()} | {:error, term()}
+  def load_keypair(path) when is_binary(path) do
+    with {:ok, %File.Stat{size: sz}} <- File.stat(path),
+         true <- sz <= @max_envelope_bytes || {:error, :envelope_too_large},
+         {:ok, json} <- File.read(path) do
+      decode_keypair(json)
+    end
+  end
+
+  @doc """
+  Encodes a PQC public key (safe to embed in Nerves firmware / Release configs) into JSON.
+  """
+  @spec encode_public_key(keypair() | map()) :: String.t()
+  def encode_public_key(%{alg: alg, public_key: pub} = kp) do
+    kid = Map.get(kp, :key_id) || key_fingerprint(alg, pub)
+
+    JSON.encode!(%{
+      "version" => 1,
+      "kind" => "zigris_pqc_public_key",
+      "alg" => Atom.to_string(alg),
+      "key_id" => kid,
+      "public_key_b64" => Base.encode64(pub)
+    })
+  end
+
+  @doc """
+  Decodes a JSON-encoded PQC public key (validates algorithm and key_id fingerprint).
+  """
+  @spec decode_public_key(String.t()) ::
+          {:ok, %{alg: alg(), key_id: String.t(), public_key: binary()}} | {:error, term()}
+  def decode_public_key(json) when is_binary(json) and byte_size(json) <= @max_envelope_bytes do
+    with {:ok,
+          %{
+            "version" => 1,
+            "kind" => "zigris_pqc_public_key",
+            "alg" => alg_str,
+            "key_id" => kid,
+            "public_key_b64" => pub_b64
+          }} <- JSON.decode(json),
+         true <- is_binary(kid) and is_binary(pub_b64),
+         {:ok, alg} <- parse_alg(alg_str),
+         {:ok, pub} <- Base.decode64(pub_b64),
+         true <- key_fingerprint(alg, pub) == kid do
+      {:ok, %{alg: alg, key_id: kid, public_key: pub}}
+    else
+      _ -> {:error, :invalid_pqc_public_key}
+    end
+  end
+
+  def decode_public_key(_), do: {:error, :invalid_pqc_public_key}
+
+  @doc """
+  Loads a PQC public key JSON file from disk.
+  """
+  @spec load_public_key(String.t()) ::
+          {:ok, %{alg: alg(), key_id: String.t(), public_key: binary()}} | {:error, term()}
+  def load_public_key(path) when is_binary(path) do
+    with {:ok, %File.Stat{size: sz}} <- File.stat(path),
+         true <- sz <= @max_envelope_bytes || {:error, :envelope_too_large},
+         {:ok, json} <- File.read(path) do
+      decode_public_key(json)
+    end
+  end
+
   defp safe_crypto_verify(alg, msg, sig, pub_key) when is_binary(pub_key) do
     try do
       :crypto.verify(alg, :none, msg, sig, pub_key) == true

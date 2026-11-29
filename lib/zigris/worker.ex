@@ -16,7 +16,7 @@ defmodule Zigris.Worker do
   - **Isolated session calls** (`MyWorker.add(session, 1, 2)`).
   """
 
-  alias Zigris.{Compiler, Handle, Policy, Pool, Session, Wire}
+  alias Zigris.{Compiler, Handle, Policy, Pool, Precompiled, PQC, Session, Wire}
 
   @reserved_names MapSet.new([
                     "child_spec",
@@ -30,7 +30,8 @@ defmodule Zigris.Worker do
                     "sigil_Z",
                     "__manifest__",
                     "__zigris_build__",
-                    "__zigris_profiles__"
+                    "__zigris_profiles__",
+                    "__zigris_bundle_subdir__"
                   ])
 
   @valid_fn_ident ~r/^[a-z][a-z0-9_]*$/
@@ -147,6 +148,115 @@ defmodule Zigris.Worker do
   end
 
   defp explicit_target?(_), do: false
+
+  @doc false
+  def resolve_runtime_artifact(
+        build,
+        host_policy,
+        otp_app,
+        bundle_subdir,
+        require_bundled?,
+        mod_trusted_keys,
+        safe_opts
+      ) do
+    trusted_keys_res =
+      resolve_trusted_keys(
+        Keyword.get(safe_opts, :trusted_keys, mod_trusted_keys) ||
+          Application.get_env(:zigris, :trusted_keys)
+      )
+
+    with {:ok, resolved_keys} <- trusted_keys_res do
+      select_opts =
+        [trusted_keys: resolved_keys]
+        |> then(fn acc ->
+          case Keyword.fetch(safe_opts, :target_profile) do
+            {:ok, tp} -> Keyword.put(acc, :target_profile, tp)
+            :error -> acc
+          end
+        end)
+
+      cond do
+        is_binary(Keyword.get(safe_opts, :precompiled_dir)) ->
+          dir = Keyword.fetch!(safe_opts, :precompiled_dir)
+
+          with {:ok, selected} <- Precompiled.select_from_dir(dir, select_opts),
+               :ok <- verify_selected_contract(selected, build.manifest, host_policy) do
+            {:ok, selected.binary_path, selected.binary_sha256, selected.manifest}
+          end
+
+        is_atom(otp_app) and not is_nil(otp_app) and bundled_dir_present?(otp_app, bundle_subdir) ->
+          with {:ok, selected} <-
+                 Precompiled.select_bundled(otp_app, bundle_subdir, select_opts),
+               :ok <- verify_selected_contract(selected, build.manifest, host_policy) do
+            {:ok, selected.binary_path, selected.binary_sha256, selected.manifest}
+          end
+
+        require_bundled? ->
+          {:error, {:bundled_worker_missing, otp_app, bundle_subdir}}
+
+        true ->
+          {:ok, build.binary_path, build.binary_sha256, build.manifest}
+      end
+    end
+  end
+
+  defp bundled_dir_present?(otp_app, subdir) do
+    try do
+      priv = Application.app_dir(otp_app, "priv")
+      File.dir?(Path.join([priv, "zigris", "workers", subdir]))
+    rescue
+      _ -> false
+    end
+  end
+
+  defp verify_selected_contract(selected, expected_manifest, host_policy) do
+    if selected.manifest.abi_hash != expected_manifest.abi_hash do
+      {:error,
+       {:abi_hash_mismatch,
+        expected: expected_manifest.abi_hash,
+        actual: selected.manifest.abi_hash,
+        diff: Zigris.Manifest.diff_summary(expected_manifest, selected.manifest)}}
+    else
+      Policy.check_allowed(host_policy, selected.manifest.policy)
+    end
+  end
+
+  defp resolve_trusted_keys(nil), do: {:ok, nil}
+  defp resolve_trusted_keys(keys) when is_list(keys), do: normalize_trusted_key_list(keys)
+  defp resolve_trusted_keys(keys) when is_map(keys), do: {:ok, keys}
+  defp resolve_trusted_keys(fun) when is_function(fun, 0), do: resolve_trusted_keys(fun.())
+
+  defp resolve_trusted_keys({m, f, a}) when is_atom(m) and is_atom(f) and is_list(a),
+    do: resolve_trusted_keys(apply(m, f, a))
+
+  defp resolve_trusted_keys(path) when is_binary(path) do
+    case PQC.load_public_key(path) do
+      {:ok, key} -> {:ok, [key]}
+      {:error, _} = err -> err
+    end
+  end
+
+  defp resolve_trusted_keys(other), do: {:error, {:invalid_trusted_keys, other}}
+
+  defp normalize_trusted_key_list(list) do
+    Enum.reduce_while(list, {:ok, []}, fn
+      path, {:ok, acc} when is_binary(path) ->
+        case PQC.load_public_key(path) do
+          {:ok, key} -> {:cont, {:ok, [key | acc]}}
+          {:error, _} = err -> {:halt, err}
+        end
+
+      key, {:ok, acc} when is_map(key) ->
+        {:cont, {:ok, [key | acc]}}
+
+      other, _ ->
+        {:halt, {:error, {:invalid_trusted_key_entry, other}}}
+    end)
+    |> case do
+      {:ok, acc} -> {:ok, Enum.reverse(acc)}
+      err -> err
+    end
+  end
 
   @doc false
   def validate_exported_fn_name!(name, file, line) do
@@ -344,6 +454,17 @@ defmodule Zigris.Worker do
     struct_map = Wire.normalize_struct_map(Keyword.get(opts, :structs))
     default_pool_size = Keyword.get(opts, :pool_size)
     module_timeout = Keyword.get(opts, :timeout)
+    otp_app = Keyword.get(opts, :otp_app)
+
+    bundle_subdir =
+      Keyword.get(opts, :bundled) ||
+        env.module
+        |> Module.split()
+        |> List.last()
+        |> Macro.underscore()
+
+    require_bundled? = Keyword.get(opts, :require_bundled, false) == true
+    mod_trusted_keys = Keyword.get(opts, :trusted_keys)
 
     base_limits =
       case module_timeout do
@@ -381,6 +502,10 @@ defmodule Zigris.Worker do
       @zigris_profiles unquote(Macro.escape(Keyword.get(opts, :profiles, [])))
       @zigris_structs unquote(Macro.escape(struct_map))
       @zigris_default_pool_base_opts unquote(Macro.escape(default_pool_base_opts))
+      @zigris_otp_app unquote(otp_app)
+      @zigris_bundle_subdir unquote(bundle_subdir)
+      @zigris_require_bundled unquote(require_bundled?)
+      @zigris_trusted_keys unquote(Macro.escape(mod_trusted_keys))
       @zigris_zig_path unquote(zig_path)
 
       @spec __manifest__() :: Zigris.Manifest.t()
@@ -391,6 +516,9 @@ defmodule Zigris.Worker do
 
       @spec __zigris_profiles__() :: [atom()]
       def __zigris_profiles__, do: @zigris_profiles
+
+      @spec __zigris_bundle_subdir__() :: String.t()
+      def __zigris_bundle_subdir__, do: @zigris_bundle_subdir
 
       @doc """
       OTP supervision child specification. Add `#{inspect(__MODULE__)}` (or
@@ -410,24 +538,61 @@ defmodule Zigris.Worker do
       def start_supervised(pool_opts \\ []) do
         safe_opts =
           pool_opts
-          |> Keyword.take([:name, :size, :timeout, :limits, :callbacks, :structs])
+          |> Keyword.take([
+            :name,
+            :size,
+            :timeout,
+            :limits,
+            :callbacks,
+            :structs,
+            :precompiled_dir,
+            :trusted_keys,
+            :target_profile
+          ])
           |> Keyword.put_new(:name, __MODULE__)
 
-        Zigris.Pool.start_supervised(build_runtime_opts(safe_opts))
+        with {:ok, runtime_opts} <- build_runtime_opts(safe_opts) do
+          Zigris.Pool.start_supervised(runtime_opts)
+        end
       end
 
       @spec start_link(keyword()) :: GenServer.on_start()
       def start_link(start_opts \\ []) do
-        safe_opts = Keyword.take(start_opts, [:name, :timeout, :limits, :callbacks, :structs])
-        Zigris.Session.start_link(build_runtime_opts(safe_opts))
+        safe_opts =
+          Keyword.take(start_opts, [
+            :name,
+            :timeout,
+            :limits,
+            :callbacks,
+            :structs,
+            :precompiled_dir,
+            :trusted_keys,
+            :target_profile
+          ])
+
+        with {:ok, runtime_opts} <- build_runtime_opts(safe_opts) do
+          Zigris.Session.start_link(runtime_opts)
+        end
       end
 
       @spec start_pool(keyword()) :: {:ok, Zigris.Pool.pool_ref()} | {:error, term()}
       def start_pool(pool_opts \\ []) do
         safe_opts =
-          Keyword.take(pool_opts, [:name, :size, :timeout, :limits, :callbacks, :structs])
+          Keyword.take(pool_opts, [
+            :name,
+            :size,
+            :timeout,
+            :limits,
+            :callbacks,
+            :structs,
+            :precompiled_dir,
+            :trusted_keys,
+            :target_profile
+          ])
 
-        Zigris.Pool.start_link(build_runtime_opts(safe_opts))
+        with {:ok, runtime_opts} <- build_runtime_opts(safe_opts) do
+          Zigris.Pool.start_link(runtime_opts)
+        end
       end
 
       defp default_pool_opts do
@@ -435,41 +600,55 @@ defmodule Zigris.Worker do
       end
 
       defp build_runtime_opts(safe_opts) do
-        merged_structs =
-          Map.merge(
-            @zigris_structs,
-            Zigris.Wire.normalize_struct_map(Keyword.get(safe_opts, :structs))
-          )
+        with {:ok, bin_path, bin_sha, manifest} <-
+               Zigris.Worker.resolve_runtime_artifact(
+                 @zigris_build,
+                 @zigris_host_policy,
+                 @zigris_otp_app,
+                 @zigris_bundle_subdir,
+                 @zigris_require_bundled,
+                 @zigris_trusted_keys,
+                 safe_opts
+               ) do
+          merged_structs =
+            Map.merge(
+              @zigris_structs,
+              Zigris.Wire.normalize_struct_map(Keyword.get(safe_opts, :structs))
+            )
 
-        base = [
-          binary_path: @zigris_build.binary_path,
-          expected_sha256: @zigris_build.binary_sha256,
-          manifest: @zigris_build.manifest,
-          policy: @zigris_host_policy,
-          limits: Keyword.merge(@zigris_limits, Keyword.get(safe_opts, :limits, [])),
-          callbacks: Keyword.get(safe_opts, :callbacks, %{}),
-          structs: merged_structs
-        ]
+          base = [
+            binary_path: bin_path,
+            expected_sha256: bin_sha,
+            manifest: manifest,
+            policy: @zigris_host_policy,
+            limits: Keyword.merge(@zigris_limits, Keyword.get(safe_opts, :limits, [])),
+            callbacks: Keyword.get(safe_opts, :callbacks, %{}),
+            structs: merged_structs
+          ]
 
-        base
-        |> then(fn acc ->
-          case Keyword.fetch(safe_opts, :timeout) do
-            {:ok, t} -> Keyword.put(acc, :timeout, t)
-            :error -> acc
-          end
-        end)
-        |> then(fn acc ->
-          case Keyword.fetch(safe_opts, :name) do
-            {:ok, n} -> Keyword.put(acc, :name, n)
-            :error -> acc
-          end
-        end)
-        |> then(fn acc ->
-          case Keyword.fetch(safe_opts, :size) do
-            {:ok, s} -> Keyword.put(acc, :size, s)
-            :error -> acc
-          end
-        end)
+          opts =
+            base
+            |> then(fn acc ->
+              case Keyword.fetch(safe_opts, :timeout) do
+                {:ok, t} -> Keyword.put(acc, :timeout, t)
+                :error -> acc
+              end
+            end)
+            |> then(fn acc ->
+              case Keyword.fetch(safe_opts, :name) do
+                {:ok, n} -> Keyword.put(acc, :name, n)
+                :error -> acc
+              end
+            end)
+            |> then(fn acc ->
+              case Keyword.fetch(safe_opts, :size) do
+                {:ok, s} -> Keyword.put(acc, :size, s)
+                :error -> acc
+              end
+            end)
+
+          {:ok, opts}
+        end
       end
 
       @spec stop() :: :ok

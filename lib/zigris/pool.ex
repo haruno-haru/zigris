@@ -288,23 +288,29 @@ defmodule Zigris.Pool do
                 {:ok, pool_ref}
 
               :error ->
-                opts = runtime_opts_fun.() |> Keyword.put(:name, mod)
+                case normalize_runtime_opts(runtime_opts_fun.()) do
+                  {:ok, resolved_opts} ->
+                    opts = Keyword.put(resolved_opts, :name, mod)
 
-                spec = %{
-                  id: mod,
-                  start: {__MODULE__, :start_supervised, [opts]},
-                  type: :supervisor
-                }
+                    spec = %{
+                      id: mod,
+                      start: {__MODULE__, :start_supervised, [opts]},
+                      type: :supervisor
+                    }
 
-                case DynamicSupervisor.start_child(Zigris.DefaultPoolSupervisor, spec) do
-                  {:ok, _sup_pid} ->
-                    case whereis(mod) do
-                      {:ok, pool_ref} -> {:ok, pool_ref}
-                      :error -> {:error, :pool_registration_failed}
+                    case DynamicSupervisor.start_child(Zigris.DefaultPoolSupervisor, spec) do
+                      {:ok, _sup_pid} ->
+                        case whereis(mod) do
+                          {:ok, pool_ref} -> {:ok, pool_ref}
+                          :error -> {:error, :pool_registration_failed}
+                        end
+
+                      {:error, {:already_started, _}} ->
+                        whereis(mod) |> normalize_whereis()
+
+                      {:error, _} = err ->
+                        err
                     end
-
-                  {:error, {:already_started, _}} ->
-                    whereis(mod) |> normalize_whereis()
 
                   {:error, _} = err ->
                     err
@@ -315,6 +321,10 @@ defmodule Zigris.Pool do
         )
     end
   end
+
+  defp normalize_runtime_opts({:ok, opts}) when is_list(opts), do: {:ok, opts}
+  defp normalize_runtime_opts({:error, _} = err), do: err
+  defp normalize_runtime_opts(opts) when is_list(opts), do: {:ok, opts}
 
   defp normalize_whereis({:ok, _} = ok), do: ok
   defp normalize_whereis(:error), do: {:error, :pool_unavailable}
