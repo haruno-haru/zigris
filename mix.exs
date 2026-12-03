@@ -56,8 +56,8 @@ defmodule Zigris.MixProject do
 
   defp docs do
     [
-      main: "Zigris",
-      extras: ["LICENSE"]
+      main: "readme",
+      extras: ["README.md", "LICENSE"]
     ]
   end
 end
