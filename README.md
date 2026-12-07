@@ -278,12 +278,12 @@ pipes.
 
 ## Examples
 
-Runnable standalone scripts are in [`examples/`](examples/):
+Runnable standalone scripts are in [`examples/`](https://github.com/haruno-haru/zigris/tree/main/examples):
 
-- [`examples/01_basic.exs`](examples/01_basic.exs) - pure Zig `~Z`, direct returns, and automatic `>= 64 KiB` zero-copy
-- [`examples/02_resources_and_crashes.exs`](examples/02_resources_and_crashes.exs) - OTP supervision, `Resource(T)`, Elixir structs, crash and timeout recovery
-- [`examples/03_nx_simd.exs`](examples/03_nx_simd.exs) - `Nx.Tensor` zero-copy interop with Zig `@Vector` SIMD
-- [`examples/04_edge_pqc_push.exs`](examples/04_edge_pqc_push.exs) - ML-DSA-87 signed edge push, zero-downtime hot-swap, and cleanup
+- [`examples/01_basic.exs`](https://github.com/haruno-haru/zigris/blob/main/examples/01_basic.exs) - pure Zig `~Z`, direct returns, and automatic `>= 64 KiB` zero-copy
+- [`examples/02_resources_and_crashes.exs`](https://github.com/haruno-haru/zigris/blob/main/examples/02_resources_and_crashes.exs) - OTP supervision, `Resource(T)`, Elixir structs, crash and timeout recovery
+- [`examples/03_nx_simd.exs`](https://github.com/haruno-haru/zigris/blob/main/examples/03_nx_simd.exs) - `Nx.Tensor` zero-copy interop with Zig `@Vector` SIMD
+- [`examples/04_edge_pqc_push.exs`](https://github.com/haruno-haru/zigris/blob/main/examples/04_edge_pqc_push.exs) - ML-DSA-87 signed edge push, zero-downtime hot-swap, and cleanup
 
 Run any example with `mix run examples/01_basic.exs`.
 

@@ -20,6 +20,15 @@ defmodule Zigris.MixProject do
     ]
   end
 
+  def cli do
+    [
+      preferred_envs: [
+        docs: :docs,
+        "hex.publish": :docs
+      ]
+    ]
+  end
+
   def application do
     [
       mod: {Zigris.Application, []},
@@ -29,7 +38,8 @@ defmodule Zigris.MixProject do
 
   defp deps do
     [
-      {:nx, ">= 0.9.0", optional: true}
+      {:nx, ">= 0.9.0", optional: true},
+      {:ex_doc, "~> 0.37", only: :docs, runtime: false}
     ]
   end
 

@@ -149,25 +149,29 @@ defmodule Zigris.Toolchain do
     if File.regular?(zig_bin) do
       {:ok, zig_bin}
     else
-      :global.trans(
-        {:zigris_toolchain_download, version, cache_root},
-        fn ->
-          if File.regular?(zig_bin) do
-            {:ok, zig_bin}
-          else
-            with {:ok, platform} <- host_platform(),
-                 {:ok, artifact} <- lookup_artifact(version, platform),
-                 :ok <- download_and_extract(artifact, install_dir, exe_name, opts) do
-              if File.regular?(zig_bin) do
-                {:ok, zig_bin}
-              else
-                {:error, {:zig_binary_missing_after_extract, zig_bin}}
+      if Keyword.get(opts, :allow_download, true) do
+        :global.trans(
+          {{:zigris_toolchain_download, version, cache_root}, self()},
+          fn ->
+            if File.regular?(zig_bin) do
+              {:ok, zig_bin}
+            else
+              with {:ok, platform} <- host_platform(),
+                   {:ok, artifact} <- lookup_artifact(version, platform),
+                   :ok <- download_and_extract(artifact, install_dir, exe_name, opts) do
+                if File.regular?(zig_bin) do
+                  {:ok, zig_bin}
+                else
+                  {:error, {:zig_binary_missing_after_extract, zig_bin}}
+                end
               end
             end
-          end
-        end,
-        [node()]
-      )
+          end,
+          [node()]
+        )
+      else
+        {:error, {:zig_toolchain_not_cached, version, zig_bin}}
+      end
     end
   end
 

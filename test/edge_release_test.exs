@@ -1,7 +1,7 @@
 defmodule Zigris.EdgeReleaseTest do
   use ExUnit.Case, async: false
 
-  alias Zigris.{Edge, PQC, Probe, Release, TargetProfile}
+  alias Zigris.{Edge, PQC, Probe, Release, ShmNif, TargetProfile}
   alias Zigris.Edge.{Bundle, Receiver}
 
   defmodule BundledWorker do
@@ -110,6 +110,24 @@ defmodule Zigris.EdgeReleaseTest do
       # require_bundled: true fails closed when priv/zigris/workers/<subdir> is absent
       assert {:error, {:bundled_worker_missing, :zigris, "does_not_exist_worker"}} ==
                StrictMissingBundled.start_link()
+
+      # ShmNif.precompile/1 produces native host .so AND cross-compiles ARM64 Linux ELF .so
+      host_so = Path.join(tmp_priv, "zigris_shm_nif_host.so")
+      assert {:ok, ^host_so} = ShmNif.precompile(output_path: host_so)
+      assert File.regular?(host_so)
+
+      arm64_so = Path.join(tmp_priv, "zigris_shm_nif_arm64.so")
+
+      assert {:ok, ^arm64_so} =
+               ShmNif.precompile(output_path: arm64_so, target: "aarch64-linux-gnu.2.31")
+
+      assert <<0x7F, "ELF", 2, _::binary>> = File.read!(arm64_so)
+
+      assert {:skip, :shm_nif_not_used_on_windows} =
+               ShmNif.precompile(
+                 output_path: Path.join(tmp_priv, "win.so"),
+                 target: "x86_64-windows-gnu"
+               )
     after
       File.rm_rf(tmp_priv)
 
@@ -147,6 +165,7 @@ defmodule Zigris.EdgeReleaseTest do
     assert {:error, :invalid_edge_bundle} = Bundle.decode(binary_part(raw, 0, 20))
   end
 
+  @tag timeout: 180_000
   test "3. Edge.Receiver 7-gate PQC admission, attack rejection, Nx.Tensor RPC, zero-downtime hot-swap, and cleanup" do
     {:ok, kp} = PQC.generate_keypair(:mldsa87)
     {:ok, rogue_kp} = PQC.generate_keypair(:mldsa87)

@@ -281,7 +281,7 @@ defmodule Zigris.Pool do
         ensure_application_started!()
 
         :global.trans(
-          {:zigris_lazy_pool, mod},
+          {{:zigris_lazy_pool, mod}, self()},
           fn ->
             case whereis(mod) do
               {:ok, pool_ref} ->

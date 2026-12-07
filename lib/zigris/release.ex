@@ -4,9 +4,12 @@ defmodule Zigris.Release do
   and Burrito single-file executables.
 
   Add `&Zigris.Release.bundle/1` after `:assemble` in your `mix.exs` release
-  steps to cross-compile and optionally PQC-sign configured `Zigris.Worker`
-  modules directly into the assembled release's `priv/zigris/workers/` directory
-  without shipping the Zig compiler or host build cache.
+  steps to:
+  1. Cross-compile and optionally PQC-sign configured `Zigris.Worker` modules
+     directly into `<release>/lib/<app>-<vsn>/priv/zigris/workers/<subdir>/`.
+  2. Precompile `zigris_shm_nif.so` directly into `<release>/lib/zigris-<vsn>/priv/`
+     so zero-copy `SCM_RIGHTS` shared memory and DMA-BUF transfers work out of
+     the box on target machines with no Zig compiler and no cache directory.
 
   ## Example (`mix.exs`)
 
@@ -26,33 +29,36 @@ defmodule Zigris.Release do
         release_workers: [
           {MyApp.Vision, [:orangepi_zero3w, :x86_64_linux]}
         ],
-        release_signing_key: "priv/zigris/keys/signing.key.json"
+        release_signing_key: "keys/signing.key.json"
   """
 
-  alias Zigris.{PQC, Precompiled}
+  alias Zigris.{PQC, Precompiled, ShmNif}
 
   @doc """
   `Mix.Release` step that builds and bundles configured Zigris worker variants
-  into `<release.path>/lib/<app>-<vsn>/priv/zigris/workers/<subdir>/`.
+  and precompiles `zigris_shm_nif.so` into the assembled release.
+
+  ## Options
+  - `:workers` - override `config :zigris, :release_workers`
+  - `:pqc_keypair` / `:pqc_key_path` - override `config :zigris, :release_signing_key`
+  - `:optimize` - override worker optimization mode (defaults to each worker's own build mode)
+  - `:bundle_shm_nif` - precompile `zigris_shm_nif.so` into `:zigris`'s `priv/` (default `true`)
+  - `:nif_target` - Zig `-target` triple for cross-compiling `zigris_shm_nif.so` (defaults to `ZIGRIS_NIF_TARGET` env var or native host)
+  - `:erts_include_dir` - target ERTS include dir containing `erl_nif.h` (auto-detects `ERTS_INCLUDE_DIR`, `release.erts_source`, or host ERTS)
   """
   @spec bundle(struct(), keyword()) :: struct()
   def bundle(%{name: app_name, path: release_path, applications: apps} = release, opts \\ []) do
-    vsn =
-      case Map.get(apps, app_name) do
-        app_opts when is_list(app_opts) -> Keyword.fetch!(app_opts, :vsn)
-        _ -> release.version
-      end
-
+    vsn = app_version(apps, app_name, release.version)
     priv_root = Path.join([release_path, "lib", "#{app_name}-#{vsn}", "priv"])
 
     workers =
       Keyword.get(opts, :workers) ||
         Application.get_env(:zigris, :release_workers, [])
 
-    case bundle_workers(workers, priv_root, opts) do
-      {:ok, _manifest_entries} ->
-        release
-
+    with {:ok, _manifest_entries} <- bundle_workers(workers, priv_root, opts),
+         :ok <- maybe_bundle_shm_nif(release, apps, release_path, opts) do
+      release
+    else
       {:error, reason} ->
         raise "Zigris.Release.bundle/2 failed: #{inspect(reason)}"
     end
@@ -66,19 +72,19 @@ defmodule Zigris.Release do
           {:ok, [map()]} | {:error, term()}
   def bundle_workers(workers, priv_root, opts \\ [])
       when is_list(workers) and is_binary(priv_root) do
-    optimize = Keyword.get(opts, :optimize, :release_safe)
+    explicit_opt = Keyword.get(opts, :optimize)
 
     with {:ok, pqc_keypair} <- resolve_signing_keypair(opts) do
       Enum.reduce_while(workers, {:ok, []}, fn entry, {:ok, acc} ->
         with {:ok, worker_mod, profiles} <- normalize_worker_entry(entry, opts),
-             {:ok, source_path, subdir} <- extract_worker_source(worker_mod),
+             {:ok, source_path, subdir, worker_opt} <- extract_worker_source(worker_mod),
              out_dir = Path.join([priv_root, "zigris", "workers", subdir]),
              build_opts =
                opts
                |> Keyword.take([:zig_version, :cache_dir, :force])
                |> Keyword.merge(
                  output_dir: out_dir,
-                 optimize: optimize,
+                 optimize: explicit_opt || worker_opt || :release_safe,
                  pqc_keypair: pqc_keypair
                ),
              {:ok, variants} <- Precompiled.build_variants(source_path, profiles, build_opts) do
@@ -98,6 +104,99 @@ defmodule Zigris.Release do
         {:ok, list} -> {:ok, Enum.reverse(list)}
         err -> err
       end
+    end
+  end
+
+  defp maybe_bundle_shm_nif(release, apps, release_path, opts) do
+    bundle_nif? =
+      Keyword.get(opts, :bundle_shm_nif, Application.get_env(:zigris, :bundle_shm_nif, true))
+
+    if bundle_nif? do
+      case Map.get(apps, :zigris) do
+        zigris_opts when is_list(zigris_opts) ->
+          zigris_vsn = Keyword.fetch!(zigris_opts, :vsn)
+
+          so_path =
+            Path.join([release_path, "lib", "zigris-#{zigris_vsn}", "priv", "zigris_shm_nif.so"])
+
+          nif_target =
+            Keyword.get(opts, :nif_target) ||
+              Application.get_env(:zigris, :nif_target) ||
+              System.get_env("ZIGRIS_NIF_TARGET") ||
+              infer_nerves_nif_target()
+
+          erts_inc =
+            Keyword.get(opts, :erts_include_dir) ||
+              release_erts_include(release)
+
+          nif_opts =
+            opts
+            |> Keyword.take([:zig_version, :cache_dir])
+            |> Keyword.put(:output_path, so_path)
+            |> then(fn acc ->
+              if nif_target, do: Keyword.put(acc, :target, nif_target), else: acc
+            end)
+            |> then(fn acc ->
+              if erts_inc, do: Keyword.put(acc, :erts_include_dir, erts_inc), else: acc
+            end)
+
+          case ShmNif.precompile(nif_opts) do
+            {:ok, _path} -> :ok
+            {:skip, _reason} -> :ok
+            {:error, _} = err -> err
+          end
+
+        _ ->
+          :ok
+      end
+    else
+      :ok
+    end
+  end
+
+  defp release_erts_include(release) do
+    case Map.get(release, :erts_source) do
+      dir when is_binary(dir) ->
+        inc = Path.join(dir, "include")
+        if File.regular?(Path.join(inc, "erl_nif.h")), do: inc, else: nil
+
+      _ ->
+        nil
+    end
+  end
+
+  defp infer_nerves_nif_target do
+    case System.get_env("CROSSCOMPILE") do
+      prefix when is_binary(prefix) and prefix != "" ->
+        base = Path.basename(prefix)
+        abi = if String.contains?(base, "musl"), do: "musl", else: "gnu.2.31"
+
+        cond do
+          String.starts_with?(base, "aarch64-") ->
+            "aarch64-linux-#{abi}"
+
+          String.starts_with?(base, "x86_64-") ->
+            "x86_64-linux-#{abi}"
+
+          String.starts_with?(base, "riscv64-") ->
+            "riscv64-linux-#{abi}"
+
+          String.starts_with?(base, "arm-") or String.starts_with?(base, "armv7") ->
+            if abi == "musl", do: "arm-linux-musleabihf", else: "arm-linux-gnueabihf.2.31"
+
+          true ->
+            nil
+        end
+
+      _ ->
+        nil
+    end
+  end
+
+  defp app_version(apps, app_name, fallback) do
+    case Map.get(apps, app_name) do
+      app_opts when is_list(app_opts) -> Keyword.fetch!(app_opts, :vsn)
+      _ -> fallback
     end
   end
 
@@ -139,7 +238,7 @@ defmodule Zigris.Release do
               mod |> Module.split() |> List.last() |> Macro.underscore()
             end
 
-          {:ok, build.source_path, subdir}
+          {:ok, build.source_path, subdir, Map.get(build, :optimize)}
         else
           {:error, {:not_a_zigris_worker, mod}}
         end

@@ -1,11 +1,17 @@
 defmodule Zigris.ShmNif do
-  @moduledoc false
+  @moduledoc """
+  Shared-memory and authenticated `AF_UNIX` `SCM_RIGHTS` NIF loader and
+  precompiler for zero-toolchain releases and Nerves firmware.
+  """
 
-  alias Zigris.Toolchain
+  alias Zigris.{TargetProfile, Toolchain}
 
   @doc """
-  Compiles (via `zig cc`, cached by content hash) and loads the tiny OS
-  shared-memory and `SCM_RIGHTS` NIF on demand.
+  Loads the OS shared-memory and `SCM_RIGHTS` NIF.
+
+  Checks precompiled `priv/zigris_shm_nif.so` first (zero compiler required in
+  production releases / Nerves). In development, compiles `c_src/zigris_shm_nif.c`
+  via cached `zig cc` on demand without triggering unexpected network downloads.
   """
   @spec ensure_loaded(keyword()) :: :ok | {:error, term()}
   def ensure_loaded(opts \\ []) do
@@ -26,6 +32,57 @@ defmodule Zigris.ShmNif do
         other ->
           {:error, {:shm_nif_unsupported_os, other}}
       end
+    end
+  end
+
+  @doc """
+  Precompiles `c_src/zigris_shm_nif.c` into `opts[:output_path]` using `zig cc`
+  for native releases or cross-compiled targets (e.g., Nerves ARM64).
+
+  ## Options
+  - `:output_path` - destination `.so` path (required)
+  - `:target` - optional Zig `-target` triple (e.g. `"aarch64-linux-gnu.2.31"`, `"aarch64-macos"`). Omit for native host.
+  - `:target_profile` - optional `%Zigris.TargetProfile{}` converted to a dynamic-loader-compatible NIF target
+  - `:erts_include_dir` - optional path containing `erl_nif.h` (defaults to `ERTS_INCLUDE_DIR` env var or host ERTS include dir)
+  - `:zig_version` / `:cache_dir` - toolchain options passed to `Zigris.Toolchain.ensure/1`
+  """
+  @spec precompile(keyword()) :: {:ok, String.t()} | {:skip, term()} | {:error, term()}
+  def precompile(opts) when is_list(opts) do
+    output_path = Keyword.fetch!(opts, :output_path)
+    target = resolve_nif_target(opts)
+
+    if windows_target?(target) do
+      {:skip, :shm_nif_not_used_on_windows}
+    else
+      c_src = find_c_src()
+
+      with true <-
+             (is_binary(c_src) and File.regular?(c_src)) || {:error, :shm_nif_source_missing},
+           {:ok, erts_include} <- resolve_erts_include_dir(opts),
+           {:ok, zig_bin} <- Toolchain.ensure(opts) do
+        File.mkdir_p!(Path.dirname(output_path))
+        compile_so_atomic(zig_bin, erts_include, c_src, output_path, target)
+      end
+    end
+  end
+
+  @doc false
+  @spec resolve_erts_include_dir(keyword()) :: {:ok, String.t()} | {:error, term()}
+  def resolve_erts_include_dir(opts \\ []) do
+    candidates =
+      [
+        Keyword.get(opts, :erts_include_dir),
+        System.get_env("ERTS_INCLUDE_DIR"),
+        System.get_env("ERL_EI_INCLUDE_DIR"),
+        host_erts_include_dir()
+      ]
+      |> Enum.filter(&(is_binary(&1) and &1 != ""))
+      |> Enum.map(&Path.expand/1)
+      |> Enum.uniq()
+
+    case Enum.find(candidates, &File.regular?(Path.join(&1, "erl_nif.h"))) do
+      nil -> {:error, {:erts_include_dir_not_found, candidates}}
+      dir -> {:ok, dir}
     end
   end
 
@@ -58,18 +115,14 @@ defmodule Zigris.ShmNif do
 
   defp compile_with_zig_cc(opts) do
     c_src = find_c_src()
+    # Never trigger an unexpected Zig download at runtime during worker spawn
+    tc_opts = Keyword.put_new(opts, :allow_download, false)
 
     with true <- (is_binary(c_src) and File.regular?(c_src)) || {:error, :shm_nif_source_missing},
-         {:ok, zig_bin} <- Toolchain.ensure(opts),
+         {:ok, zig_bin} <- Toolchain.ensure(tc_opts),
          {:ok, platform} <- Toolchain.host_platform(),
+         {:ok, erts_include} <- resolve_erts_include_dir(opts),
          {:ok, c_bytes} <- File.read(c_src) do
-      erts_include =
-        Path.join([
-          :code.root_dir() |> List.to_string(),
-          "erts-#{:erlang.system_info(:version)}",
-          "include"
-        ])
-
       key =
         :crypto.hash(:sha256, [c_bytes, "|", platform, "|", erts_include])
         |> Base.encode16(case: :lower)
@@ -83,12 +136,12 @@ defmodule Zigris.ShmNif do
         {:ok, so_path}
       else
         :global.trans(
-          {:zigris_shm_nif_compile, key},
+          {{:zigris_shm_nif_compile, key}, self()},
           fn ->
             if File.regular?(so_path) do
               {:ok, so_path}
             else
-              compile_so_atomic(zig_bin, erts_include, c_src, so_path)
+              compile_so_atomic(zig_bin, erts_include, c_src, so_path, nil)
             end
           end,
           [node()]
@@ -97,19 +150,34 @@ defmodule Zigris.ShmNif do
     end
   end
 
-  defp compile_so_atomic(zig_bin, erts_include, c_src, so_path) do
+  defp compile_so_atomic(zig_bin, erts_include, c_src, so_path, target) do
     nonce = Base.encode16(:crypto.strong_rand_bytes(6), case: :lower)
     tmp_so = "#{so_path}.tmp.#{nonce}"
 
+    is_darwin? =
+      if is_binary(target) do
+        String.contains?(target, "macos") or String.contains?(target, "darwin")
+      else
+        match?({:unix, :darwin}, :os.type())
+      end
+
     os_flags =
-      case :os.type() do
-        {:unix, :darwin} -> ["-dynamiclib", "-undefined", "dynamic_lookup"]
-        _ -> ["-shared", "-fPIC"]
+      if is_darwin? do
+        ["-dynamiclib", "-undefined", "dynamic_lookup"]
+      else
+        ["-shared", "-fPIC"]
+      end
+
+    target_flags =
+      if is_binary(target) and target != "" do
+        ["-target", target]
+      else
+        []
       end
 
     args =
       ["cc", "-O2", "-Wall", "-Wextra", "-I", erts_include] ++
-        os_flags ++ ["-o", tmp_so, c_src]
+        target_flags ++ os_flags ++ ["-o", tmp_so, c_src]
 
     try do
       case System.cmd(zig_bin, args, stderr_to_stdout: true) do
@@ -123,6 +191,50 @@ defmodule Zigris.ShmNif do
     after
       File.rm(tmp_so)
     end
+  end
+
+  defp resolve_nif_target(opts) do
+    cond do
+      is_binary(opts[:target]) and opts[:target] != "" ->
+        opts[:target]
+
+      match?(%TargetProfile{}, opts[:target_profile]) ->
+        target_from_profile(opts[:target_profile])
+
+      true ->
+        nil
+    end
+  end
+
+  # NIF `.so` libraries loaded via dlopen() into glibc-linked `beam.smp` must match
+  # the dynamic loader ABI (`gnu` on Debian/Ubuntu/Buildroot, `musl` on Alpine).
+  defp target_from_profile(%TargetProfile{arch: arch, os: :linux, abi: :musl}),
+    do: "#{arch}-linux-musl"
+
+  defp target_from_profile(%TargetProfile{arch: arch, os: :linux, abi: {:gnu, _}}),
+    do: "#{arch}-linux-gnu.2.31"
+
+  defp target_from_profile(%TargetProfile{arch: arch, os: :macos}),
+    do: "#{arch}-macos"
+
+  defp target_from_profile(%TargetProfile{arch: arch, os: :windows}),
+    do: "#{arch}-windows-gnu"
+
+  defp target_from_profile(%TargetProfile{} = tp),
+    do: TargetProfile.to_zig_target(tp)
+
+  defp windows_target?(nil), do: match?({:win32, _}, :os.type())
+
+  defp windows_target?(target) when is_binary(target) do
+    String.contains?(target, "windows")
+  end
+
+  defp host_erts_include_dir do
+    Path.join([
+      :code.root_dir() |> List.to_string(),
+      "erts-#{:erlang.system_info(:version)}",
+      "include"
+    ])
   end
 
   defp find_c_src do

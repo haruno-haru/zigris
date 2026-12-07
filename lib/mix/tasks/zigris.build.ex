@@ -10,11 +10,12 @@ defmodule Mix.Tasks.Zigris.Build do
 
       mix zigris.build zig/image_ops.zig --profiles orangepi_zero3w,arm64_portable --sign priv/zigris/keys/signing.key.json
       mix zigris.build MyApp.Vision --profiles orangepi_zero3w --optimize release_fast --sign priv/zigris/keys/signing.key.json
+      mix zigris.build --nif [--target aarch64-linux-gnu.2.31] [--erts-include /path/to/erts/include] [--out priv/zigris_shm_nif.so]
   """
 
   use Mix.Task
 
-  alias Zigris.{PQC, Precompiled}
+  alias Zigris.{PQC, Precompiled, ShmNif}
 
   @impl true
   def run(args) do
@@ -25,10 +26,47 @@ defmodule Mix.Tasks.Zigris.Build do
           out: :string,
           optimize: :string,
           sign: :string,
-          force: :boolean
+          force: :boolean,
+          nif: :boolean,
+          target: :string,
+          erts_include: :string
         ]
       )
 
+    if opts[:nif] == true do
+      run_nif_build(opts)
+    else
+      run_worker_build(opts, pos)
+    end
+  end
+
+  defp run_nif_build(opts) do
+    out_path = opts[:out] || Path.join(["priv", "zigris_shm_nif.so"])
+
+    nif_opts =
+      [output_path: out_path]
+      |> then(fn acc ->
+        if opts[:target], do: Keyword.put(acc, :target, opts[:target]), else: acc
+      end)
+      |> then(fn acc ->
+        if opts[:erts_include],
+          do: Keyword.put(acc, :erts_include_dir, opts[:erts_include]),
+          else: acc
+      end)
+
+    case ShmNif.precompile(nif_opts) do
+      {:ok, path} ->
+        Mix.shell().info("Built Zigris SHM NIF: #{path} (target=#{opts[:target] || "host"})")
+
+      {:skip, reason} ->
+        Mix.shell().info("Skipped Zigris SHM NIF: #{inspect(reason)}")
+
+      {:error, reason} ->
+        Mix.raise("Zigris SHM NIF build failed: #{inspect(reason)}")
+    end
+  end
+
+  defp run_worker_build(opts, pos) do
     target_arg =
       case pos do
         [arg] ->

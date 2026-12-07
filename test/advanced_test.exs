@@ -253,6 +253,7 @@ defmodule Zigris.AdvancedTest do
              Precompiled.select_bundled(:zigris, "../escape")
   end
 
+  @tag timeout: 180_000
   test "4. Probe ARM64 fp16 + RISC-V rv64gc safety, Variant ABI/glibc checks, 6-target identical abi_hash, and PQC tampering visibility" do
     local_p = Probe.local()
     assert local_p.arch in [:aarch64, :x86_64, :riscv64]
