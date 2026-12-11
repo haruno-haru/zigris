@@ -10,4 +10,7 @@ erl_crash.dump
 /.zig-cache/
 /zig-out/
 /priv/workers/
+/priv/zigris/
+/priv/zigris_shm_nif.so
+/keys/
 /tmp/

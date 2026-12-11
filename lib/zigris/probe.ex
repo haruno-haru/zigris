@@ -162,10 +162,34 @@ defmodule Zigris.Probe do
     s = :erlang.system_info(:system_architecture) |> List.to_string()
 
     cond do
-      String.starts_with?(s, "aarch64") or String.starts_with?(s, "arm64") -> :aarch64
-      String.starts_with?(s, "x86_64") or String.starts_with?(s, "amd64") -> :x86_64
-      String.starts_with?(s, "riscv64") -> :riscv64
-      String.starts_with?(s, "arm") -> :arm
+      String.starts_with?(s, "aarch64") or String.starts_with?(s, "arm64") ->
+        :aarch64
+
+      String.starts_with?(s, "x86_64") or String.starts_with?(s, "amd64") ->
+        :x86_64
+
+      String.starts_with?(s, "riscv64") ->
+        :riscv64
+
+      String.starts_with?(s, "arm") ->
+        :arm
+
+      s == "win32" or match?({:win32, _}, :os.type()) ->
+        detect_windows_arch()
+
+      true ->
+        :unknown
+    end
+  end
+
+  defp detect_windows_arch do
+    raw =
+      (System.get_env("PROCESSOR_ARCHITEW6432") || System.get_env("PROCESSOR_ARCHITECTURE") || "")
+      |> String.upcase()
+
+    cond do
+      raw in ["AMD64", "X86_64", "X64"] -> :x86_64
+      raw in ["ARM64", "AARCH64"] -> :aarch64
       true -> :unknown
     end
   end
@@ -183,34 +207,62 @@ defmodule Zigris.Probe do
   # -- Linux probing (/proc/self/auxv + /proc/cpuinfo multi-core intersection) --
 
   defp detect_linux_abi do
-    cond do
-      Path.wildcard("/lib/ld-musl-*.so*") != [] or Path.wildcard("/usr/lib/ld-musl-*.so*") != [] ->
+    case detect_abi_from_proc_maps() do
+      :musl ->
         :musl
 
-      true ->
-        case System.find_executable("ldd") do
-          nil ->
-            # Default to static musl for maximum portability (e.g. minimal Nerves rootfs)
+      :gnu ->
+        detect_glibc_version_via_ldd()
+
+      :unknown ->
+        cond do
+          Path.wildcard("/lib/ld-musl-*.so*") != [] or
+              Path.wildcard("/usr/lib/ld-musl-*.so*") != [] ->
             :musl
 
-          ldd ->
-            try do
-              {out, _} = System.cmd(ldd, ["--version"], stderr_to_stdout: true)
-              first_line = out |> String.split("\n", parts: 2) |> hd() |> String.trim()
+          true ->
+            detect_glibc_version_via_ldd()
+        end
+    end
+  end
 
-              cond do
-                String.contains?(out, "musl") ->
-                  :musl
+  defp detect_abi_from_proc_maps do
+    case File.read("/proc/self/maps") do
+      {:ok, maps} ->
+        cond do
+          String.contains?(maps, "ld-musl-") -> :musl
+          String.contains?(maps, "libc.so.6") or String.contains?(maps, "ld-linux") -> :gnu
+          true -> :unknown
+        end
 
-                match = Regex.run(~r/(\d+\.\d+)\s*$/, first_line) ->
-                  {:gnu, Enum.at(match, 1)}
+      _ ->
+        :unknown
+    end
+  end
 
-                true ->
-                  {:gnu, nil}
-              end
-            rescue
-              _ -> :musl
-            end
+  defp detect_glibc_version_via_ldd do
+    case System.find_executable("ldd") do
+      nil ->
+        # Default to static musl for maximum portability (e.g. minimal Nerves rootfs)
+        :musl
+
+      ldd ->
+        try do
+          {out, _} = System.cmd(ldd, ["--version"], stderr_to_stdout: true)
+          first_line = out |> String.split("\n", parts: 2) |> hd() |> String.trim()
+
+          cond do
+            String.contains?(out, "musl") ->
+              :musl
+
+            match = Regex.run(~r/(\d+\.\d+)\s*$/, first_line) ->
+              {:gnu, Enum.at(match, 1)}
+
+            true ->
+              {:gnu, nil}
+          end
+        rescue
+          _ -> :musl
         end
     end
   end
@@ -389,7 +441,7 @@ defmodule Zigris.Probe do
   defp parse_linux_cpuinfo_intersection(key_name, feature_map) do
     case File.read("/proc/cpuinfo") do
       {:ok, text} ->
-        regex = ~r/^#{Regex.escape(key_name)}\s*:/
+        regex = ~r/^#{Regex.escape(key_name)}\s*:/m
 
         if Regex.match?(regex, text) do
           {:ok, parse_cpuinfo_intersection_text(text, key_name, feature_map)}

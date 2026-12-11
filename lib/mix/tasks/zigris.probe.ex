@@ -8,7 +8,7 @@ defmodule Mix.Tasks.Zigris.Probe do
   ## Usage
 
       mix zigris.probe
-      mix zigris.probe --name orangepi_zero3w --node nerves@172.31.27.241
+      elixir --name probe@127.0.0.1 --cookie <cookie> -S mix zigris.probe --name edge_arm64 --node nerves@nerves.local
   """
 
   use Mix.Task
@@ -17,8 +17,8 @@ defmodule Mix.Tasks.Zigris.Probe do
 
   @impl true
   def run(args) do
-    {opts, _, _} =
-      OptionParser.parse(args,
+    {opts, _pos} =
+      OptionParser.parse!(args,
         strict: [name: :string, node: :string]
       )
 
@@ -30,6 +30,14 @@ defmodule Mix.Tasks.Zigris.Probe do
           Probe.local()
 
         node_str ->
+          unless Node.alive?() do
+            Mix.raise(
+              "Local node is not distributed; cannot probe remote node #{node_str}.\n" <>
+                "Run with distribution enabled:\n" <>
+                "  elixir --name probe@127.0.0.1 --cookie <cookie> -S mix zigris.probe --node #{node_str}"
+            )
+          end
+
           node_atom = String.to_atom(node_str)
 
           case Probe.remote(node_atom) do

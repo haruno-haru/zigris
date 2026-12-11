@@ -6,14 +6,15 @@ defmodule Zigris.Edge.Receiver do
   ## Security guarantees (7-gate admission pipeline)
   1. **Fail-closed PQC**: Refuses to start without at least one trusted PQC public key
      (`:mldsa87` / `:slh_dsa_*`). Unsigned bundles are always rejected.
-  2. **Strict bounds & slug check**: Enforces `max_bundle_bytes` (default 32 MiB),
-     `max_workers` (default 16), and strict deployment slug validation; staged filenames
-     are derived solely from the verified SHA-256 hex digest.
+  2. **Strict bounds, slug & worker quota check**: Enforces `max_bundle_bytes` (default 32 MiB),
+     total OS worker cap `max_workers` (default 16), and strict deployment slug validation;
+     staged filenames are derived solely from the verified SHA-256 hex digest.
   3. **Local SHA-256 recomputation**: Never trusts sender-supplied hashes.
-  4. **Zero-execution manifest verification**: Extracts SHA-256-verified embedded
-     manifest (rejecting corrupt or dual-blob shadowed manifests) before touching disk.
-  5. **CNSA 2.0 PQC signature verification**: Verifies ML-DSA-87 / SLH-DSA signature
-     binding `(alg, actual_sha256, manifest.abi_hash)` against `trusted_keys`.
+  4. **CNSA 2.0 PQC signature verification (pre-parse)**: Verifies the scoped ML-DSA-87 / SLH-DSA
+     signature binding `(alg, actual_sha256, bundle.abi_hash, deployment_name)` against
+     `trusted_keys` before parsing the embedded manifest or touching disk.
+  5. **Zero-execution manifest verification**: Extracts the SHA-256-verified embedded
+     manifest (rejecting corrupt, ambiguous, or target-mismatched payloads).
   6. **Hardware/ABI compatibility gate**: Rejects binaries targeting wrong architecture,
      missing CPU ISA features, or incompatible libc before spawning.
   7. **Capability policy ceiling + Nerves `noexec`-safe staging**: Enforces the edge
@@ -25,10 +26,12 @@ defmodule Zigris.Edge.Receiver do
   use GenServer
 
   alias Zigris.{Manifest, Policy, Pool, PQC, Probe, Variant}
+  alias Zigris.Application, as: ZigrisApp
   alias Zigris.Edge.Bundle
 
   @default_max_bundle_bytes 32 * 1024 * 1024
   @default_max_workers 16
+  @hot_swap_drain_ms 500
 
   defstruct [
     :trusted_keys,
@@ -39,7 +42,9 @@ defmodule Zigris.Edge.Receiver do
     :max_workers,
     :default_timeout,
     :default_limits,
-    deployments: %{}
+    :hot_swap_drain_ms,
+    deployments: %{},
+    retiring: %{}
   ]
 
   @doc """
@@ -59,6 +64,7 @@ defmodule Zigris.Edge.Receiver do
   - `:max_workers` - max concurrent deployed workers (default `16`)
   - `:timeout` - default RPC call timeout in ms (default `5_000`)
   - `:limits` - default worker session limits (e.g. `max_crashes: {5, :minute}`)
+  - `:hot_swap_drain_ms` - grace period in ms before stopping a replaced pool during hot-swap (default `500`; `0` stops immediately)
   """
   @spec start_link(keyword()) :: GenServer.on_start()
   def start_link(opts) when is_list(opts) do
@@ -93,15 +99,23 @@ defmodule Zigris.Edge.Receiver do
   - `:limits` - per-deployment session limits
   - `:callbacks` - Elixir reverse callbacks map
   - `:structs` - struct hydration map/list
+  - `:hot_swap_drain_ms` - override grace period in ms before stopping the replaced pool
   """
   @spec deploy(GenServer.server(), Bundle.t() | binary(), keyword()) ::
           {:ok, map()} | {:error, term()}
   def deploy(server \\ __MODULE__, bundle_or_bin, opts \\ []) do
-    GenServer.call(
-      server,
-      {:deploy, bundle_or_bin, opts},
-      Keyword.get(opts, :deploy_timeout, 30_000)
-    )
+    if is_list(opts) do
+      timeout =
+        case Keyword.get(opts, :deploy_timeout, 30_000) do
+          :infinity -> :infinity
+          ms when is_integer(ms) and ms > 0 -> ms
+          _ -> 30_000
+        end
+
+      GenServer.call(server, {:deploy, bundle_or_bin, opts}, timeout)
+    else
+      {:error, {:invalid_deploy_options, opts}}
+    end
   end
 
   @doc """
@@ -226,10 +240,26 @@ defmodule Zigris.Edge.Receiver do
   @impl true
   def init(opts) do
     Process.flag(:trap_exit, true)
+    ensure_deployments_table!()
 
     with {:ok, trusted_keys} <- resolve_required_trusted_keys(Keyword.get(opts, :trusted_keys)),
          {:ok, policy} <- Policy.normalize(Keyword.get(opts, :policy, :pure)),
-         {:ok, staging_dir} <- resolve_staging_dir(Keyword.get(opts, :staging_dir)) do
+         {:ok, staging_dir} <- resolve_staging_dir(Keyword.get(opts, :staging_dir)),
+         {:ok, max_bundle_bytes} <-
+           validate_pos_int(
+             Keyword.get(opts, :max_bundle_bytes, @default_max_bundle_bytes),
+             :invalid_max_bundle_bytes
+           ),
+         {:ok, max_workers} <-
+           validate_pos_int(
+             Keyword.get(opts, :max_workers, @default_max_workers),
+             :invalid_max_workers
+           ),
+         {:ok, hot_swap_drain_ms} <-
+           validate_non_neg_int(
+             Keyword.get(opts, :hot_swap_drain_ms, @hot_swap_drain_ms),
+             :invalid_hot_swap_drain_ms
+           ) do
       local_profile = Keyword.get(opts, :target_profile) || Probe.local()
 
       state = %__MODULE__{
@@ -237,11 +267,13 @@ defmodule Zigris.Edge.Receiver do
         policy: policy,
         local_profile: local_profile,
         staging_dir: staging_dir,
-        max_bundle_bytes: Keyword.get(opts, :max_bundle_bytes, @default_max_bundle_bytes),
-        max_workers: Keyword.get(opts, :max_workers, @default_max_workers),
+        max_bundle_bytes: max_bundle_bytes,
+        max_workers: max_workers,
         default_timeout: Keyword.get(opts, :timeout),
         default_limits: Keyword.get(opts, :limits, []),
-        deployments: %{}
+        hot_swap_drain_ms: hot_swap_drain_ms,
+        deployments: %{},
+        retiring: %{}
       }
 
       {:ok, state}
@@ -281,20 +313,60 @@ defmodule Zigris.Edge.Receiver do
         {:reply, {:error, {:unknown_deployment, slug}}, state}
 
       {entry, remaining} ->
+        delete_deployment_ets(self(), slug)
         safe_stop_pool(entry.pool)
-        maybe_cleanup_staged_binary(entry.binary_path, remaining)
+        maybe_cleanup_staged_binary(entry.binary_path, remaining, state.retiring)
         {:reply, :ok, %{state | deployments: remaining}}
     end
   end
 
   @impl true
+  def handle_info({:retire_pool, sup_pid}, state) do
+    case Map.pop(state.retiring, sup_pid) do
+      {nil, _} ->
+        {:noreply, state}
+
+      {%{pool: pool, binary_path: path}, rest_retiring} ->
+        safe_stop_pool(pool)
+        maybe_cleanup_staged_binary(path, state.deployments, rest_retiring)
+        {:noreply, %{state | retiring: rest_retiring}}
+    end
+  end
+
+  def handle_info({:EXIT, pid, _reason}, state) do
+    case Map.pop(state.retiring, pid) do
+      {%{binary_path: path}, rest_retiring} ->
+        maybe_cleanup_staged_binary(path, state.deployments, rest_retiring)
+        {:noreply, %{state | retiring: rest_retiring}}
+
+      {nil, _} ->
+        case Enum.find(state.deployments, fn {_slug, entry} -> pool_sup_pid(entry.pool) == pid end) do
+          {slug, entry} ->
+            remaining = Map.delete(state.deployments, slug)
+            delete_deployment_ets(self(), slug)
+            maybe_cleanup_staged_binary(entry.binary_path, remaining, state.retiring)
+            {:noreply, %{state | deployments: remaining}}
+
+          nil ->
+            {:noreply, state}
+        end
+    end
+  end
+
   def handle_info(_msg, state), do: {:noreply, state}
 
   @impl true
   def terminate(_reason, state) do
+    clear_receiver_ets(self())
+
     Enum.each(state.deployments, fn {_name, entry} ->
       safe_stop_pool(entry.pool)
-      File.rm(entry.binary_path)
+      force_rm_binary(entry.binary_path)
+    end)
+
+    Enum.each(state.retiring, fn {_pid, entry} ->
+      safe_stop_pool(entry.pool)
+      force_rm_binary(entry.binary_path)
     end)
 
     :ok
@@ -303,18 +375,26 @@ defmodule Zigris.Edge.Receiver do
   # -- 7-gate verified deployment pipeline --
 
   defp do_deploy(bundle_or_bin, opts, state) do
-    replace? = Keyword.get(opts, :replace, true)
-    pool_size = Keyword.get(opts, :pool_size, 1)
-
-    with {:ok, %Bundle{} = bundle} <- decode_if_binary(bundle_or_bin, state.max_bundle_bytes),
+    with :ok <- validate_deploy_opts(opts),
+         replace? = Keyword.get(opts, :replace, true),
+         pool_size = Keyword.get(opts, :pool_size, 1),
+         {:ok, %Bundle{} = bundle} <- decode_if_binary(bundle_or_bin, state.max_bundle_bytes),
          {:ok, slug} <- Bundle.validate_name(bundle.name),
-         :ok <- check_capacity_and_replace(slug, replace?, state),
+         :ok <- check_capacity_and_replace(slug, replace?, pool_size, state),
          :ok <- check_bundle_size(bundle.binary, state.max_bundle_bytes),
          {:ok, actual_sha} <- verify_sha256(bundle.binary, bundle.binary_sha256),
+         {:ok, sig_env} <- PQC.decode_envelope(bundle.signature_json),
+         :ok <-
+           PQC.verify_artifact(
+             sig_env,
+             actual_sha,
+             bundle.abi_hash,
+             state.trusted_keys,
+             expected_scope: slug
+           ),
          {:ok, manifest} <- Manifest.extract_from_binary(bundle.binary),
          :ok <- verify_abi_match(bundle.abi_hash, manifest.abi_hash),
-         {:ok, sig_env} <- PQC.decode_envelope(bundle.signature_json),
-         :ok <- PQC.verify_artifact(sig_env, actual_sha, manifest.abi_hash, state.trusted_keys),
+         :ok <- verify_target_match(bundle.target, manifest.target),
          :ok <- Variant.check_compatible(manifest, state.local_profile),
          :ok <- Policy.check_allowed(state.policy, manifest.policy),
          {:ok, staged_path} <-
@@ -339,42 +419,116 @@ defmodule Zigris.Edge.Receiver do
 
       case Pool.start_link(start_opts) do
         {:ok, new_pool} ->
-          old_entry = Map.get(state.deployments, slug)
-          {:ok, pool_stats} = Pool.stats(new_pool)
+          case Pool.stats(new_pool) do
+            {:ok, pool_stats} ->
+              old_entry = Map.get(state.deployments, slug)
 
-          entry = %{
-            name: slug,
-            pool: new_pool,
-            pool_size: pool_size,
-            binary_path: staged_path,
-            binary_sha256: actual_sha,
-            abi_hash: manifest.abi_hash,
-            target: manifest.target,
-            pqc_alg: sig_env.alg,
-            pqc_key_id: sig_env.key_id,
-            sandbox: get_sandbox_status(pool_stats),
-            shm_sideband: get_shm_status(pool_stats),
-            functions: Enum.map(manifest.functions, & &1["name"]),
-            deployed_at: DateTime.utc_now()
-          }
+              entry = %{
+                name: slug,
+                pool: new_pool,
+                pool_size: pool_size,
+                binary_path: staged_path,
+                binary_sha256: actual_sha,
+                abi_hash: manifest.abi_hash,
+                target: manifest.target,
+                pqc_alg: sig_env.alg,
+                pqc_key_id: sig_env.key_id,
+                sandbox: get_sandbox_status(pool_stats),
+                shm_sideband: get_shm_status(pool_stats),
+                functions: Enum.map(manifest.functions, & &1["name"]),
+                deployed_at: DateTime.utc_now()
+              }
 
-          new_deployments = Map.put(state.deployments, slug, entry)
+              new_deployments = Map.put(state.deployments, slug, entry)
+              put_deployment_ets(self(), slug, new_pool)
+              drain_ms = Keyword.get(opts, :hot_swap_drain_ms, state.hot_swap_drain_ms)
 
-          if old_entry != nil do
-            safe_stop_pool(old_entry.pool)
-            maybe_cleanup_staged_binary(old_entry.binary_path, new_deployments)
+              new_retiring =
+                cond do
+                  old_entry == nil ->
+                    state.retiring
+
+                  drain_ms == 0 ->
+                    safe_stop_pool(old_entry.pool)
+
+                    maybe_cleanup_staged_binary(
+                      old_entry.binary_path,
+                      new_deployments,
+                      state.retiring
+                    )
+
+                    state.retiring
+
+                  true ->
+                    old_sup = pool_sup_pid(old_entry.pool)
+                    Process.send_after(self(), {:retire_pool, old_sup}, drain_ms)
+
+                    Map.put(state.retiring, old_sup, %{
+                      pool: old_entry.pool,
+                      binary_path: old_entry.binary_path
+                    })
+                end
+
+              {:ok, public_deployment_summary(entry),
+               %{state | deployments: new_deployments, retiring: new_retiring}}
+
+            {:error, reason} ->
+              safe_stop_pool(new_pool)
+              maybe_cleanup_staged_binary(staged_path, state.deployments, state.retiring)
+              {:error, {:pool_startup_check_failed, reason}}
           end
 
-          {:ok, public_deployment_summary(entry), %{state | deployments: new_deployments}}
-
         {:error, reason} ->
-          maybe_cleanup_staged_binary(staged_path, state.deployments)
+          maybe_cleanup_staged_binary(staged_path, state.deployments, state.retiring)
           {:error, reason}
       end
     end
   end
 
   defp lookup_pool(server, slug) do
+    case resolve_server_pid(server) do
+      pid when is_pid(pid) ->
+        table = ZigrisApp.edge_deployments_table()
+
+        if :ets.whereis(table) != :undefined do
+          case :ets.lookup(table, {pid, slug}) do
+            [{{^pid, ^slug}, {:zigris_pool, sup_pid, _, _, _} = pool}] ->
+              if Process.alive?(sup_pid) do
+                {:ok, pool}
+              else
+                {:error, {:unknown_deployment, slug}}
+              end
+
+            _ ->
+              if Process.alive?(pid) do
+                {:error, {:unknown_deployment, slug}}
+              else
+                {:error, :receiver_not_running}
+              end
+          end
+        else
+          fallback_lookup_pool(server, slug)
+        end
+
+      nil ->
+        {:error, :receiver_not_running}
+
+      :remote ->
+        fallback_lookup_pool(server, slug)
+    end
+  end
+
+  defp resolve_server_pid(pid) when is_pid(pid),
+    do: if(node(pid) == node(), do: pid, else: :remote)
+
+  defp resolve_server_pid(name) when is_atom(name), do: Process.whereis(name)
+  defp resolve_server_pid({:via, _, _} = name), do: GenServer.whereis(name)
+  defp resolve_server_pid({:global, _} = name), do: GenServer.whereis(name)
+  defp resolve_server_pid({_name, remote_node}) when remote_node != node(), do: :remote
+  defp resolve_server_pid({name, _local_node}) when is_atom(name), do: Process.whereis(name)
+  defp resolve_server_pid(_), do: nil
+
+  defp fallback_lookup_pool(server, slug) do
     try do
       GenServer.call(server, {:lookup, slug}, 5_000)
     catch
@@ -382,6 +536,70 @@ defmodule Zigris.Edge.Receiver do
       :exit, {:timeout, _} -> {:error, :receiver_timeout}
     end
   end
+
+  defp ensure_deployments_table! do
+    table = ZigrisApp.edge_deployments_table()
+
+    if :ets.whereis(table) == :undefined do
+      {:ok, _} = Application.ensure_all_started(:zigris)
+    end
+
+    :ok
+  end
+
+  defp put_deployment_ets(receiver_pid, slug, pool) do
+    table = ZigrisApp.edge_deployments_table()
+
+    if :ets.whereis(table) != :undefined do
+      :ets.insert(table, {{receiver_pid, slug}, pool})
+    end
+  end
+
+  defp delete_deployment_ets(receiver_pid, slug) do
+    table = ZigrisApp.edge_deployments_table()
+
+    if :ets.whereis(table) != :undefined do
+      :ets.delete(table, {receiver_pid, slug})
+    end
+  end
+
+  defp clear_receiver_ets(receiver_pid) do
+    table = ZigrisApp.edge_deployments_table()
+
+    if :ets.whereis(table) != :undefined do
+      :ets.match_delete(table, {{receiver_pid, :_}, :_})
+    end
+  end
+
+  defp pool_sup_pid({:zigris_pool, sup_pid, _, _, _}), do: sup_pid
+
+  defp validate_deploy_opts(opts) when is_list(opts) do
+    replace? = Keyword.get(opts, :replace, true)
+    pool_size = Keyword.get(opts, :pool_size, 1)
+    drain_ms = Keyword.get(opts, :hot_swap_drain_ms, 0)
+
+    cond do
+      not is_boolean(replace?) ->
+        {:error, {:invalid_replace_option, replace?}}
+
+      not is_integer(pool_size) or pool_size < 1 ->
+        {:error, {:invalid_pool_size, pool_size}}
+
+      not is_integer(drain_ms) or drain_ms < 0 ->
+        {:error, {:invalid_hot_swap_drain_ms, drain_ms}}
+
+      true ->
+        :ok
+    end
+  end
+
+  defp validate_deploy_opts(other), do: {:error, {:invalid_deploy_options, other}}
+
+  defp validate_pos_int(n, _err) when is_integer(n) and n > 0, do: {:ok, n}
+  defp validate_pos_int(_, err), do: {:error, err}
+
+  defp validate_non_neg_int(n, _err) when is_integer(n) and n >= 0, do: {:ok, n}
+  defp validate_non_neg_int(_, err), do: {:error, err}
 
   defp decode_if_binary(%Bundle{} = b, _max_bytes), do: {:ok, b}
 
@@ -391,14 +609,17 @@ defmodule Zigris.Edge.Receiver do
 
   defp decode_if_binary(_, _), do: {:error, :invalid_edge_bundle}
 
-  defp check_capacity_and_replace(slug, replace?, state) do
-    exists? = Map.has_key?(state.deployments, slug)
+  defp check_capacity_and_replace(slug, replace?, pool_size, state) do
+    existing = Map.get(state.deployments, slug)
+    current_workers = state.deployments |> Map.values() |> Enum.reduce(0, &(&1.pool_size + &2))
+    replaced_workers = if existing != nil, do: existing.pool_size, else: 0
+    projected_workers = current_workers - replaced_workers + pool_size
 
     cond do
-      exists? and not replace? ->
+      existing != nil and not replace? ->
         {:error, {:already_deployed, slug}}
 
-      not exists? and map_size(state.deployments) >= state.max_workers ->
+      projected_workers > state.max_workers ->
         {:error, {:max_workers_reached, state.max_workers}}
 
       true ->
@@ -416,10 +637,13 @@ defmodule Zigris.Edge.Receiver do
     end
   end
 
+  defp check_bundle_size(_, _), do: {:error, :invalid_bundle_binary}
+
   defp verify_sha256(bin, claimed) do
     actual = :crypto.hash(:sha256, bin) |> Base.encode16(case: :lower)
 
-    if is_binary(claimed) and String.downcase(claimed) == actual do
+    if is_binary(claimed) and byte_size(claimed) == 64 and
+         :crypto.hash_equals(String.downcase(claimed), actual) do
       {:ok, actual}
     else
       {:error, :binary_sha256_mismatch}
@@ -427,60 +651,90 @@ defmodule Zigris.Edge.Receiver do
   end
 
   defp verify_abi_match(claimed, actual) do
-    if is_binary(claimed) and String.downcase(claimed) == String.downcase(actual) do
+    if is_binary(claimed) and is_binary(actual) and byte_size(claimed) == byte_size(actual) and
+         :crypto.hash_equals(String.downcase(claimed), String.downcase(actual)) do
       :ok
     else
       {:error, :abi_hash_mismatch}
     end
   end
 
+  defp verify_target_match(claimed, actual) do
+    if is_binary(claimed) and is_binary(actual) and claimed == actual do
+      :ok
+    else
+      {:error, {:target_mismatch, claimed: claimed, manifest: actual}}
+    end
+  end
+
   defp stage_binary_atomically(staging_dir, sha256, bin) do
     final_path = Path.join(staging_dir, "zigris_edge_#{sha256}")
 
-    if File.regular?(final_path) and file_sha256_matches?(final_path, sha256) do
+    if regular_non_symlink?(final_path) and file_sha256_matches?(final_path, sha256) do
       _ = File.chmod(final_path, 0o500)
       {:ok, final_path}
     else
       nonce = Base.encode16(:crypto.strong_rand_bytes(8), case: :lower)
       tmp_path = Path.join(staging_dir, ".tmp_#{sha256}_#{nonce}")
 
-      try do
-        with :ok <- File.write(tmp_path, bin),
+      result =
+        with {:ok, io} <- :file.open(tmp_path, [:write, :raw, :binary, :exclusive]),
+             write_res = :file.write(io, bin),
+             _ = :file.close(io),
+             :ok <- write_res,
              :ok <- File.chmod(tmp_path, 0o500),
              :ok <- File.rename(tmp_path, final_path) do
           {:ok, final_path}
         end
-      rescue
-        e ->
-          File.rm(tmp_path)
-          {:error, {:staging_write_failed, e}}
+
+      case result do
+        {:ok, _} = ok ->
+          ok
+
+        {:error, reason} ->
+          _ = File.chmod(tmp_path, 0o600)
+          _ = File.rm(tmp_path)
+          {:error, {:staging_write_failed, reason}}
       end
     end
+  end
+
+  defp regular_non_symlink?(path) do
+    match?({:ok, %File.Stat{type: :regular}}, File.lstat(path))
   end
 
   defp file_sha256_matches?(path, expected_sha) do
     case File.read(path) do
       {:ok, bytes} ->
         actual = :crypto.hash(:sha256, bytes) |> Base.encode16(case: :lower)
-        actual == expected_sha
+        :crypto.hash_equals(actual, expected_sha)
 
       _ ->
         false
     end
   end
 
-  defp maybe_cleanup_staged_binary(path, active_deployments) do
-    still_used? =
+  defp maybe_cleanup_staged_binary(path, active_deployments, retiring) do
+    used_active? =
       active_deployments
       |> Map.values()
       |> Enum.any?(&(&1.binary_path == path))
 
-    unless still_used? do
-      # Make owner-writable before rm on stricter filesystems
-      _ = File.chmod(path, 0o600)
-      _ = File.rm(path)
+    used_retiring? =
+      retiring
+      |> Map.values()
+      |> Enum.any?(&(&1.binary_path == path))
+
+    unless used_active? or used_retiring? do
+      force_rm_binary(path)
     end
 
+    :ok
+  end
+
+  defp force_rm_binary(path) do
+    _ = File.chmod(path, 0o600)
+    _ = File.rm(path)
     :ok
   end
 
@@ -518,7 +772,9 @@ defmodule Zigris.Edge.Receiver do
   defp resolve_required_trusted_keys([]), do: {:error, :no_trusted_pqc_keys}
 
   defp resolve_required_trusted_keys(map) when is_map(map) do
-    if map_size(map) == 0, do: {:error, :no_trusted_pqc_keys}, else: {:ok, map}
+    with :ok <- PQC.validate_trusted_keys(map) do
+      {:ok, map}
+    end
   end
 
   defp resolve_required_trusted_keys(fun) when is_function(fun, 0),
@@ -529,7 +785,8 @@ defmodule Zigris.Edge.Receiver do
        do: resolve_required_trusted_keys(apply(m, f, a))
 
   defp resolve_required_trusted_keys(path) when is_binary(path) do
-    with {:ok, key} <- PQC.load_public_key(path) do
+    with {:ok, key} <- PQC.load_public_key(path),
+         :ok <- PQC.validate_trusted_keys([key]) do
       {:ok, [key]}
     end
   end
@@ -543,7 +800,10 @@ defmodule Zigris.Edge.Receiver do
         end
 
       key, {:ok, acc} when is_map(key) ->
-        {:cont, {:ok, [key | acc]}}
+        case PQC.validate_trusted_keys(key) do
+          :ok -> {:cont, {:ok, [key | acc]}}
+          {:error, _} -> {:halt, {:error, {:invalid_trusted_key_entry, key}}}
+        end
 
       other, _ ->
         {:halt, {:error, {:invalid_trusted_key_entry, other}}}
@@ -562,7 +822,8 @@ defmodule Zigris.Edge.Receiver do
       {:unix, :linux} ->
         case File.read("/proc/mounts") do
           {:ok, content} ->
-            dir_clean = String.trim_trailing(Path.expand(dir), "/")
+            resolved_dir = resolve_existing_realpath(Path.expand(dir))
+            dir_clean = String.trim_trailing(resolved_dir, "/")
 
             best_mount =
               content
@@ -570,7 +831,7 @@ defmodule Zigris.Edge.Receiver do
               |> Enum.reduce(nil, fn line, best ->
                 case String.split(line, " ") do
                   [_dev, raw_mp, _fs, opts_str | _] ->
-                    mp = String.replace(raw_mp, "\\040", " ")
+                    mp = unescape_proc_mount(raw_mp)
                     mp_clean = if mp == "/", do: "", else: String.trim_trailing(mp, "/")
 
                     matches? =
@@ -580,7 +841,7 @@ defmodule Zigris.Edge.Receiver do
                     if matches? do
                       mp_len = byte_size(mp)
 
-                      if best == nil or mp_len > elem(best, 0) do
+                      if best == nil or mp_len >= elem(best, 0) do
                         {mp_len, opts_str}
                       else
                         best
@@ -608,21 +869,94 @@ defmodule Zigris.Edge.Receiver do
     end
   end
 
+  defp unescape_proc_mount(raw) do
+    raw
+    |> String.replace("\\040", " ")
+    |> String.replace("\\011", "\t")
+    |> String.replace("\\012", "\n")
+    |> String.replace("\\134", "\\")
+  end
+
+  defp resolve_existing_realpath(path), do: resolve_existing_realpath(path, [], 0)
+
+  defp resolve_existing_realpath(path, tail, depth) when depth < 32 do
+    case File.lstat(path) do
+      {:ok, %File.Stat{type: :symlink}} ->
+        case File.read_link(path) do
+          {:ok, target} ->
+            next = Path.expand(target, Path.dirname(path))
+            resolve_existing_realpath(next, tail, depth + 1)
+
+          _ ->
+            Path.join([path | tail])
+        end
+
+      {:ok, _} ->
+        parent = Path.dirname(path)
+
+        resolved_parent =
+          if parent == path do
+            path
+          else
+            resolve_existing_realpath(parent, [Path.basename(path)], depth + 1)
+          end
+
+        Path.join([resolved_parent | tail])
+
+      {:error, :enoent} ->
+        parent = Path.dirname(path)
+
+        if parent == path do
+          Path.join([path | tail])
+        else
+          resolve_existing_realpath(parent, [Path.basename(path) | tail], depth)
+        end
+
+      _ ->
+        Path.join([path | tail])
+    end
+  end
+
+  defp resolve_existing_realpath(path, tail, _depth), do: Path.join([path | tail])
+
   defp ensure_writable_exec_dir(dir) do
-    with :ok <- File.mkdir_p(dir),
-         :ok <- File.chmod(dir, 0o700) do
-      probe = Path.join(dir, ".zigris_probe_#{:erlang.unique_integer([:positive])}")
+    case File.lstat(dir) do
+      {:ok, %File.Stat{type: :directory}} ->
+        probe_writable_dir(dir)
 
-      case File.write(probe, "ok") do
-        :ok ->
-          File.rm(probe)
-          {:ok, dir}
+      {:ok, %File.Stat{type: other}} ->
+        {:error, {:staging_dir_not_directory, dir, other}}
 
-        {:error, reason} ->
-          {:error, {:staging_dir_not_writable, dir, reason}}
-      end
-    else
-      {:error, reason} -> {:error, {:staging_dir_init_failed, dir, reason}}
+      {:error, :enoent} ->
+        with :ok <- File.mkdir_p(dir),
+             :ok <- File.chmod(dir, 0o700) do
+          probe_writable_dir(dir)
+        else
+          {:error, reason} -> {:error, {:staging_dir_init_failed, dir, reason}}
+        end
+
+      {:error, reason} ->
+        {:error, {:staging_dir_init_failed, dir, reason}}
+    end
+  end
+
+  defp probe_writable_dir(dir) do
+    nonce = Base.encode16(:crypto.strong_rand_bytes(8), case: :lower)
+    probe = Path.join(dir, ".zigris_probe_#{nonce}")
+
+    case :file.open(probe, [:write, :raw, :binary, :exclusive]) do
+      {:ok, io} ->
+        write_res = :file.write(io, "ok")
+        _ = :file.close(io)
+        _ = File.rm(probe)
+
+        case write_res do
+          :ok -> {:ok, dir}
+          {:error, reason} -> {:error, {:staging_dir_not_writable, dir, reason}}
+        end
+
+      {:error, reason} ->
+        {:error, {:staging_dir_not_writable, dir, reason}}
     end
   end
 end

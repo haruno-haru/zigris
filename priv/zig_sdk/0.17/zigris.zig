@@ -844,6 +844,13 @@ fn dispatchCall(
                     else => RT,
                 };
                 const returns_persistent = comptime typeContainsResourceOrHandle(PayloadT);
+                const mutates_resource = comptime blk: {
+                    for (finfo.param_types[start..]) |opt_pt| {
+                        if (wire.isManagedMutableResourcePtr(opt_pt.?, resource_types)) break :blk true;
+                    }
+                    break :blk false;
+                };
+                const needs_persistent_alloc = comptime (returns_persistent or mutates_resource);
 
                 const has_shm_input = comptime blk: {
                     for (finfo.param_types[start..]) |opt_pt| {
@@ -856,8 +863,9 @@ fn dispatchCall(
                 var call_args: std.meta.ArgsTuple(F) = undefined;
                 switch (p0_kind) {
                     .ctx => call_args[0] = ctx,
-                    // Resource constructors receive persistent ctx.allocator so owned memory survives arena reset!
-                    .allocator => call_args[0] = if (returns_persistent) ctx.allocator else ctx.arena,
+                    // Resource constructors and mutable `*T` mutators receive persistent
+                    // `ctx.allocator` so owned resource memory survives per-request arena reset.
+                    .allocator => call_args[0] = if (needs_persistent_alloc) ctx.allocator else ctx.arena,
                     .none => {},
                 }
 
@@ -873,16 +881,17 @@ fn dispatchCall(
                         isResourceType,
                         resource_types,
                     ) catch |err| {
+                        // Any decode failure on a call with SHM inputs may leave unread FDs
+                        // in the kernel sideband socket; mark sideband tainted to respawn cleanly.
                         if (comptime has_shm_input) {
-                            if (err == error.FdRecvFailed or err == error.ShmSidebandUnavailable) {
-                                sideband_tainted.* = true;
-                            }
+                            sideband_tainted.* = true;
                         }
                         return err;
                     };
                 }
 
                 if (reader.remaining() != 0) {
+                    if (comptime has_shm_input) sideband_tainted.* = true;
                     return error.TrailingWireBytes;
                 }
 
@@ -909,6 +918,7 @@ fn dispatchCall(
                             isHandleType,
                             isResourceType,
                         ) catch |err| {
+                            ctx.shm_cleanup.rollbackHandles(ctx.handles);
                             if (sent_sideband_out) sideband_tainted.* = true;
                             return err;
                         };
@@ -928,6 +938,7 @@ fn dispatchCall(
                             isHandleType,
                             isResourceType,
                         ) catch |err| {
+                            ctx.shm_cleanup.rollbackHandles(ctx.handles);
                             if (sent_sideband_out) sideband_tainted.* = true;
                             return err;
                         };

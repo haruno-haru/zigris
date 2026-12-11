@@ -408,7 +408,7 @@ static ERL_NIF_TERM nif_sideband_listen(ErlNifEnv *env, int argc, const ERL_NIF_
     memcpy(sa.sun_path + 1, env_spec + 1, (size_t)(n - 1));
     socklen_t slen = (socklen_t)(offsetof(struct sockaddr_un, sun_path) + (size_t)n);
 
-    if (bind(fd, (struct sockaddr *)&sa, slen) != 0 || listen(fd, 8) != 0) {
+    if (bind(fd, (struct sockaddr *)&sa, slen) != 0 || listen(fd, 64) != 0) {
         int e = errno;
         close(fd);
         return make_errno(env, e);
@@ -918,8 +918,8 @@ static ErlNifFunc nif_funcs[] = {
     {"sideband_accept", 3, nif_sideband_accept, ERL_NIF_DIRTY_JOB_IO_BOUND},
     {"sideband_send_fd", 3, nif_sideband_send_fd, ERL_NIF_DIRTY_JOB_IO_BOUND},
     {"sideband_recv_sealed_binary", 4, nif_sideband_recv_sealed_binary, ERL_NIF_DIRTY_JOB_IO_BOUND},
-    {"sideband_close", 1, nif_sideband_close, 0},
-    {"shm_fd_close", 1, nif_shm_fd_close, 0}
+    {"sideband_close", 1, nif_sideband_close, ERL_NIF_DIRTY_JOB_IO_BOUND},
+    {"shm_fd_close", 1, nif_shm_fd_close, ERL_NIF_DIRTY_JOB_IO_BOUND}
 };
 
 ERL_NIF_INIT(Elixir.Zigris.ShmNif, nif_funcs, on_load, NULL, on_upgrade, NULL)

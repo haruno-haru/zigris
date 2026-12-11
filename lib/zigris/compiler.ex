@@ -11,13 +11,14 @@ defmodule Zigris.Compiler do
   @type build_result :: %{
           binary_path: String.t(),
           binary_sha256: String.t(),
+          source_path: String.t(),
           manifest: Manifest.t(),
           target: String.t(),
           cpu: String.t() | nil,
           optimize: optimize_mode()
         }
 
-  @valid_target_regex ~r/^[a-zA-Z0-9._-]+$/
+  @valid_target_regex ~r/\A[a-zA-Z0-9._-]+\z/
   @valid_optimize [:debug, :release_safe, :release_fast, :release_small]
 
   @doc """
@@ -66,10 +67,12 @@ defmodule Zigris.Compiler do
 
       base_name = Path.basename(abs_source, ".zig")
       exe_ext = if target_is_windows?(target_label), do: ".exe", else: ""
-      out_dir = opts[:output_dir] || Path.join([cache_root, "workers", build_key])
+      cache_worker_dir = Path.join([cache_root, "workers", build_key])
       zig_cache_dir = Path.join([cache_root, "zig-cache"])
-      File.mkdir_p!(out_dir)
+      zig_global_cache_dir = Path.join([cache_root, "zig-global-cache"])
+      File.mkdir_p!(cache_worker_dir)
       File.mkdir_p!(zig_cache_dir)
+      File.mkdir_p!(zig_global_cache_dir)
 
       variant_suffix =
         cond do
@@ -78,8 +81,18 @@ defmodule Zigris.Compiler do
           true -> target_label
         end
 
+      filename = "#{base_name}_#{variant_suffix}_#{optimize}#{exe_ext}"
+      cached_binary_path = Path.join(cache_worker_dir, filename)
+
       binary_path =
-        Path.join(out_dir, "#{base_name}_#{variant_suffix}_#{optimize}#{exe_ext}")
+        case opts[:output_dir] do
+          dir when is_binary(dir) ->
+            File.mkdir_p!(dir)
+            Path.join(dir, filename)
+
+          _ ->
+            cached_binary_path
+        end
 
       required_features = parse_cpu_features(cpu)
 
@@ -91,20 +104,30 @@ defmodule Zigris.Compiler do
         required_cpu_features: required_features
       }
 
-      with :ok <-
-             maybe_run_zig(
-               zig_bin,
-               zig_cache_dir,
-               sdk_dir,
-               abs_source,
-               out_dir,
-               meta,
-               binary_path,
-               target,
-               cpu,
-               optimize,
-               opts[:force] == true
-             ),
+      compile_res =
+        :global.trans(
+          {{:zigris_compile, build_key}, self()},
+          fn ->
+            maybe_run_zig(
+              zig_bin,
+              zig_cache_dir,
+              zig_global_cache_dir,
+              sdk_dir,
+              abs_source,
+              cache_worker_dir,
+              meta,
+              cached_binary_path,
+              target,
+              cpu,
+              optimize,
+              opts[:force] == true
+            )
+          end,
+          [node()]
+        )
+
+      with :ok <- compile_res,
+           :ok <- sync_output_binary(cached_binary_path, binary_path, target_label),
            {:ok, bin_bytes} <- File.read(binary_path),
            {:ok, manifest} <- Manifest.extract_from_binary(bin_bytes) do
         {:ok,
@@ -121,9 +144,34 @@ defmodule Zigris.Compiler do
     end
   end
 
+  defp sync_output_binary(src, dst, _target_label) when src == dst, do: :ok
+
+  defp sync_output_binary(src, dst, target_label) do
+    with {:ok, src_bytes} <- File.read(src) do
+      if File.regular?(dst) and File.read(dst) == {:ok, src_bytes} do
+        :ok
+      else
+        nonce = Base.encode16(:crypto.strong_rand_bytes(6), case: :lower)
+        tmp_dst = "#{dst}.tmp.#{nonce}"
+
+        try do
+          with :ok <- File.write(tmp_dst, src_bytes),
+               :ok <-
+                 if(target_is_windows?(target_label), do: :ok, else: File.chmod(tmp_dst, 0o755)),
+               :ok <- File.rename(tmp_dst, dst) do
+            :ok
+          end
+        after
+          File.rm(tmp_dst)
+        end
+      end
+    end
+  end
+
   defp maybe_run_zig(
          zig_bin,
          zig_cache_dir,
+         zig_global_cache_dir,
          sdk_dir,
          abs_source,
          out_dir,
@@ -145,7 +193,13 @@ defmodule Zigris.Compiler do
         write_build_meta!(meta_path, meta)
 
         args =
-          ["build-exe", "--cache-dir", zig_cache_dir] ++
+          [
+            "build-exe",
+            "--cache-dir",
+            zig_cache_dir,
+            "--global-cache-dir",
+            zig_global_cache_dir
+          ] ++
             target_args(target) ++
             cpu_args(cpu) ++
             [
@@ -185,6 +239,7 @@ defmodule Zigris.Compiler do
       after
         File.rm(meta_path)
         File.rm(tmp_bin)
+        Enum.each(Path.wildcard("#{tmp_bin}.*"), &File.rm/1)
       end
     end
   end
@@ -222,7 +277,7 @@ defmodule Zigris.Compiler do
   defp normalize_cpu(:baseline), do: {:ok, "baseline"}
 
   defp normalize_cpu(c) when is_binary(c) do
-    if Regex.match?(~r/^[a-zA-Z0-9_+-]+$/, c) do
+    if Regex.match?(~r/\A[a-zA-Z0-9_+-]+\z/, c) do
       {:ok, c}
     else
       {:error, {:invalid_cpu, c}}
@@ -257,11 +312,16 @@ defmodule Zigris.Compiler do
   defp parse_cpu_features("baseline"), do: []
 
   defp parse_cpu_features(cpu_expr) when is_binary(cpu_expr) do
-    cpu_expr
-    |> String.split("+")
-    |> Enum.drop(1)
-    |> Enum.map(fn part -> part |> String.split("-") |> hd() end)
-    |> Enum.reject(&(&1 == ""))
+    # Parse `+feat` additions and `-feat` subtractions in left-to-right order
+    # after the leading CPU model name.
+    Regex.scan(~r/([+-])([a-zA-Z0-9_]+)/, cpu_expr)
+    |> Enum.reduce([], fn
+      ["+" <> _, "+", feat], acc ->
+        if feat in acc, do: acc, else: acc ++ [feat]
+
+      ["-" <> _, "-", feat], acc ->
+        List.delete(acc, feat)
+    end)
   end
 
   # Strict Zig string literal escaper (never uses Elixir `inspect/1`)

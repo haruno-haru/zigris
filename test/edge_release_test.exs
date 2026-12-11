@@ -305,18 +305,62 @@ defmodule Zigris.EdgeReleaseTest do
       assert {:error, {:already_deployed, "edge_math"}} =
                Edge.deploy(node(), v2_bundle, receiver: recv_name, replace: false)
 
-      # v1 MUST still be alive and completely unaffected by all 6 rejected attempts!
+      # Attack 7: cross-deployment name substitution (valid signature for edge_math replayed as evil_alias)
+      renamed_bundle = %{v2_bundle | name: "evil_alias"}
+
+      assert {:error, :scope_mismatch} =
+               Edge.deploy(node(), renamed_bundle, receiver: recv_name)
+
+      # Attack 8: target header tampering (valid signature & binary, mutated target field)
+      tampered_target_bundle = %{v2_bundle | target: "riscv64-linux-musl"}
+
+      assert {:error, {:target_mismatch, _}} =
+               Edge.deploy(node(), tampered_target_bundle, receiver: recv_name)
+
+      # Attack 9: unscoped V1 signature replay (Release signature replayed against scoped Edge Receiver)
+      {:ok, v1_unscoped_env} =
+        PQC.sign_artifact(kp, v2_bundle.binary_sha256, v2_bundle.abi_hash)
+
+      unscoped_bundle = %{v2_bundle | signature_json: PQC.encode_envelope(v1_unscoped_env)}
+
+      assert {:error, :scope_mismatch} =
+               Edge.deploy(node(), unscoped_bundle, receiver: recv_name)
+
+      # Attack 10: pool_size exceeding receiver max_workers total OS worker quota (default 16)
+      assert {:error, {:max_workers_reached, 16}} =
+               Edge.deploy(node(), v2_bundle, receiver: recv_name, pool_size: 17)
+
+      # Verify Edge.build_bundle honors explicit :optimize instead of forcing :release_fast
+      {:ok, safe_bundle} =
+        Edge.build_bundle({:inline, v1_zig},
+          name: :opt_check,
+          pqc_keypair: kp,
+          optimize: :release_safe
+        )
+
+      {:ok, safe_manifest} = Zigris.Manifest.extract_from_binary(safe_bundle.binary)
+      assert safe_manifest.optimize == "ReleaseSafe"
+
+      # v1 MUST still be alive and completely unaffected by all rejected attempts!
       assert 30 == Edge.call!(node(), :edge_math, "add", [10, 20], receiver: recv_name)
 
-      # 3c. Zero-downtime hot-swap v1 -> v2 via encoded ZREDGE01 wire binary
+      # 3c. Zero-downtime hot-swap v1 -> v2 via encoded ZREDGE01 wire binary (async drain + prune)
       {:ok, v2_wire} = Bundle.encode(v2_bundle)
-      {:ok, info_v2} = Edge.deploy(node(), v2_wire, receiver: recv_name, replace: true)
+
+      {:ok, info_v2} =
+        Edge.deploy(node(), v2_wire,
+          receiver: recv_name,
+          replace: true,
+          hot_swap_drain_ms: 40
+        )
+
       assert info_v2.binary_sha256 != info_v1.binary_sha256
 
       assert 1030 == Edge.call!(node(), :edge_math, "add", [10, 20], receiver: recv_name)
       assert 42 == Edge.call!(node(), :edge_math, "mul", [6, 7], receiver: recv_name)
 
-      # Old v1 staged binary must have been pruned automatically (only v2 remains)
+      # Wait briefly for async drain retirement to stop v1 pool and prune old binary
+      Process.sleep(150)
       assert length(File.ls!(staging)) == 1
 
       {:ok, [listed]} = Edge.list(node(), receiver: recv_name)

@@ -9,6 +9,8 @@ defmodule Zigris.Precompiled do
 
   alias Zigris.{Compiler, Manifest, PQC, Probe, Variant}
 
+  @valid_subdir_regex ~r/\A[a-zA-Z0-9][a-zA-Z0-9._-]*\z/
+
   @doc """
   Compiles a Zig source file across a list of named preset profiles (configured under
   `config :zigris, :profiles`), writes binaries into `output_dir`, and optionally
@@ -100,24 +102,26 @@ defmodule Zigris.Precompiled do
         {[], [_ | _] = failures} ->
           {:error, {:pqc_verification_failed, failures}}
 
-        {valid_variants, _} ->
-          Variant.select(valid_variants, target_profile)
+        {valid_variants, failures} ->
+          case Variant.select(valid_variants, target_profile) do
+            {:ok, _} = ok ->
+              ok
+
+            {:error, {:no_compatible_variant, details}} when failures != [] ->
+              {:error, {:no_compatible_variant, Map.put(details, :pqc_failures, failures)}}
+
+            other ->
+              other
+          end
       end
     end
   end
 
-  defp validate_safe_subdir(subdir) do
-    segments = String.split(subdir, "/")
-
-    cond do
-      subdir == "" or String.starts_with?(subdir, "/") or String.contains?(subdir, <<0>>) ->
-        {:error, {:invalid_bundled_subdir, subdir}}
-
-      Enum.any?(segments, &(&1 in ["", ".", ".."])) ->
-        {:error, {:invalid_bundled_subdir, subdir}}
-
-      true ->
-        :ok
+  defp validate_safe_subdir(subdir) when is_binary(subdir) do
+    if Regex.match?(@valid_subdir_regex, subdir) do
+      :ok
+    else
+      {:error, {:invalid_bundled_subdir, subdir}}
     end
   end
 
@@ -125,7 +129,17 @@ defmodule Zigris.Precompiled do
 
   defp maybe_sign(kp, build) do
     with {:ok, env} <- PQC.sign_artifact(kp, build.binary_sha256, build.manifest.abi_hash) do
-      File.write!(build.binary_path <> ".sig.json", PQC.encode_envelope(env))
+      sig_path = build.binary_path <> ".sig.json"
+      nonce = Base.encode16(:crypto.strong_rand_bytes(6), case: :lower)
+      tmp_sig = "#{sig_path}.tmp.#{nonce}"
+
+      try do
+        File.write!(tmp_sig, PQC.encode_envelope(env))
+        File.rename!(tmp_sig, sig_path)
+      after
+        File.rm(tmp_sig)
+      end
+
       {:ok, env}
     end
   end
@@ -135,12 +149,13 @@ defmodule Zigris.Precompiled do
   defp verify_optional_pqc(path, sha, abi, trusted_keys) do
     sig_path = path <> ".sig.json"
 
-    with {:ok, %File.Stat{size: sz}} <- File.stat(sig_path),
+    with {:ok, %File.Stat{type: :regular, size: sz}} <- File.stat(sig_path),
          true <- sz <= PQC.max_envelope_bytes() || {:error, :envelope_too_large},
          {:ok, json} <- File.read(sig_path),
          {:ok, env} <- PQC.decode_envelope(json) do
       PQC.verify_artifact(env, sha, abi, trusted_keys)
     else
+      {:ok, %File.Stat{type: other}} -> {:error, {:not_a_regular_file, other}}
       {:error, :enoent} -> {:error, {:missing_pqc_signature, sig_path}}
       {:error, _} = err -> err
     end

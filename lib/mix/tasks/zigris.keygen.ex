@@ -6,9 +6,9 @@ defmodule Mix.Tasks.Zigris.Keygen do
 
   ## Usage
 
-      mix zigris.keygen --out priv/zigris/keys [--alg mldsa87] [--force]
+      mix zigris.keygen [--out keys] [--alg mldsa87] [--force]
 
-  Writes two files:
+  Writes two files (outside `priv/`, which OTP/Nerves packages into releases):
   - `signing.key.json` (`0600` permissions, keep strictly on build/CI hosts, never ship to devices)
   - `trusted.pub.json` (`0644` permissions, safe to embed in Nerves firmware / Release configs)
   """
@@ -19,12 +19,13 @@ defmodule Mix.Tasks.Zigris.Keygen do
 
   @impl true
   def run(args) do
-    {opts, _pos, _} =
-      OptionParser.parse(args,
+    {opts, _pos} =
+      OptionParser.parse!(args,
         strict: [out: :string, alg: :string, force: :boolean]
       )
 
-    out_dir = opts[:out] || Path.join(["priv", "zigris", "keys"])
+    out_dir = opts[:out] || "keys"
+    reject_priv_output!(out_dir)
     alg = parse_alg!(opts[:alg])
     force? = opts[:force] == true
 
@@ -40,8 +41,7 @@ defmodule Mix.Tasks.Zigris.Keygen do
     case PQC.generate_keypair(alg) do
       {:ok, kp} ->
         File.mkdir_p!(out_dir)
-        File.write!(priv_path, PQC.encode_keypair(kp))
-        File.chmod!(priv_path, 0o600)
+        write_secret_file!(priv_path, PQC.encode_keypair(kp))
         File.write!(pub_path, PQC.encode_public_key(kp))
         File.chmod!(pub_path, 0o644)
 
@@ -51,6 +51,36 @@ defmodule Mix.Tasks.Zigris.Keygen do
 
       {:error, reason} ->
         Mix.raise("Failed to generate PQC keypair: #{inspect(reason)}")
+    end
+  end
+
+  defp reject_priv_output!(out_dir) do
+    expanded = Path.expand(out_dir)
+    priv_root = Path.expand("priv")
+
+    if expanded == priv_root or String.starts_with?(expanded, priv_root <> "/") do
+      Mix.raise(
+        "Refusing to write private signing key inside priv/ (#{out_dir}): " <>
+          "OTP releases and Nerves firmware copy priv/ verbatim. " <>
+          "Use an excluded directory such as `--out keys` and copy only `trusted.pub.json` into priv/ or /etc/zigris/."
+      )
+    end
+  end
+
+  # Creates an empty exclusive file, locks mode to 0600 BEFORE writing any secret bytes,
+  # then atomically renames into place so key material is never exposed under default umask.
+  defp write_secret_file!(dest_path, content) do
+    nonce = Base.encode16(:crypto.strong_rand_bytes(8), case: :lower)
+    tmp_path = Path.join(Path.dirname(dest_path), ".signing.key.tmp.#{nonce}")
+
+    try do
+      {:ok, io} = File.open(tmp_path, [:write, :binary, :exclusive])
+      File.close(io)
+      File.chmod!(tmp_path, 0o600)
+      File.write!(tmp_path, content)
+      File.rename!(tmp_path, dest_path)
+    after
+      File.rm(tmp_path)
     end
   end
 

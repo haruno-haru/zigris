@@ -28,6 +28,15 @@ defmodule Zigris.TargetProfile do
   Formats the profile into a Zig `-target` triple string (e.g. `"aarch64-linux-musl"`).
   """
   @spec to_zig_target(t()) :: String.t()
+  def to_zig_target(%__MODULE__{arch: :arm, os: :linux, abi: :musl}),
+    do: "arm-linux-musleabihf"
+
+  def to_zig_target(%__MODULE__{arch: :arm, os: :linux, abi: {:gnu, nil}}),
+    do: "arm-linux-gnueabihf"
+
+  def to_zig_target(%__MODULE__{arch: :arm, os: :linux, abi: {:gnu, ver}}),
+    do: "arm-linux-gnueabihf.#{ver}"
+
   def to_zig_target(%__MODULE__{arch: arch, os: :linux, abi: :musl}),
     do: "#{arch}-linux-musl"
 

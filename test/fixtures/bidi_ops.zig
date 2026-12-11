@@ -14,7 +14,7 @@ pub fn stream_progress(ctx: *zigris.Ctx, steps: u32) !u32 {
     return steps;
 }
 
-/// Synchronously calls back into Elixir ("multiply") mid-request and combines the result.
+/// Synchronously calls back into Elixir ("get_factor") mid-request and combines the result.
 pub fn compute_with_callback(ctx: *zigris.Ctx, key: []const u8, base: u32) !u32 {
     try ctx.emit("before_cb", key);
     const factor = try ctx.callElixir(u32, "get_factor", key);

@@ -10,6 +10,8 @@ defmodule Zigris.Manifest do
 
   @magic <<"ZIGRIS_MNFT_V1", 0, 0>>
   @max_manifest_bytes 4 * 1024 * 1024
+  @max_magic_matches 64
+  @max_schema_depth 32
 
   @type t :: %__MODULE__{
           wire_proto: pos_integer(),
@@ -61,6 +63,9 @@ defmodule Zigris.Manifest do
       [] ->
         {:error, :manifest_not_found}
 
+      matches when length(matches) > @max_magic_matches ->
+        {:error, :too_many_manifest_markers}
+
       matches ->
         valid_jsons =
           for {offset, 16} <- matches,
@@ -81,6 +86,10 @@ defmodule Zigris.Manifest do
   Parses and strictly validates a JSON manifest string into a `%Zigris.Manifest{}` struct.
   """
   @spec parse_json(String.t()) :: {:ok, t()} | {:error, term()}
+  def parse_json(json) when is_binary(json) and byte_size(json) > @max_manifest_bytes do
+    {:error, :manifest_too_large}
+  end
+
   def parse_json(json) when is_binary(json) do
     with {:ok, map} <- JSON.decode(json),
          true <- is_map(map) || {:error, :invalid_manifest_json},
@@ -197,29 +206,52 @@ defmodule Zigris.Manifest do
   end
 
   defp validate_manifest_shape(map) do
+    handles = Map.get(map, "handles", [])
+    features = Map.get(map, "required_cpu_features", [])
+    structs = Map.get(map, "structs", %{})
+    enums = Map.get(map, "enums", %{})
+    functions = Map.get(map, "functions", [])
+
     cond do
       not is_integer(Map.get(map, "wire_proto")) ->
         {:error, :invalid_manifest_wire_proto}
 
-      not is_list(Map.get(map, "functions", [])) ->
+      not is_list(functions) ->
         {:error, :invalid_manifest_functions}
 
-      not Enum.all?(Map.get(map, "functions", []), &valid_fn_entry?/1) ->
+      not Enum.all?(functions, &valid_fn_entry?/1) ->
         {:error, :invalid_manifest_function_entry}
 
-      not is_list(Map.get(map, "handles", [])) ->
+      not is_list(handles) or not Enum.all?(handles, &is_binary/1) ->
         {:error, :invalid_manifest_handles}
 
-      not is_map(Map.get(map, "structs", %{})) or not is_map(Map.get(map, "enums", %{})) ->
+      not is_map(structs) or not is_map(enums) ->
         {:error, :invalid_manifest_types}
 
-      not is_list(Map.get(map, "required_cpu_features", [])) ->
+      not is_list(features) or not Enum.all?(features, &is_binary/1) ->
         {:error, :invalid_manifest_cpu_features}
+
+      not within_depth?(structs, @max_schema_depth) or
+        not within_depth?(enums, @max_schema_depth) or
+          not within_depth?(functions, @max_schema_depth) ->
+        {:error, :manifest_schema_too_deep}
 
       true ->
         :ok
     end
   end
+
+  defp within_depth?(_term, depth) when depth < 0, do: false
+
+  defp within_depth?(map, depth) when is_map(map) do
+    Enum.all?(map, fn {_k, v} -> within_depth?(v, depth - 1) end)
+  end
+
+  defp within_depth?(list, depth) when is_list(list) do
+    Enum.all?(list, &within_depth?(&1, depth - 1))
+  end
+
+  defp within_depth?(_scalar, _depth), do: true
 
   defp valid_fn_entry?(%{"id" => id, "name" => name, "args" => args, "return" => _ret} = f)
        when is_integer(id) and id >= 0 and is_binary(name) and is_list(args) do

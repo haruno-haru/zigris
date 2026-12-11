@@ -91,6 +91,7 @@ const LinuxLandlock = if (builtin.os.tag == .linux) struct {
         const flags = linux.O{
             .PATH = true,
             .CLOEXEC = true,
+            .NOFOLLOW = true,
         };
         const rc = linux.openat(linux.AT.FDCWD, @ptrCast(&path_buf), flags, 0);
         const signed = sysErrno(rc);

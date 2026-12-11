@@ -295,6 +295,25 @@ pub const ShmCleanupList = struct {
     fd_count: usize = 0,
     outs: [16]shm.ShmOut = undefined,
     out_count: usize = 0,
+    created_ids: [16]u32 = undefined,
+    created_gens: [16]u32 = undefined,
+    created_count: usize = 0,
+
+    pub fn trackCreatedHandle(self: *ShmCleanupList, id: u32, gen: u32) void {
+        if (self.created_count < self.created_ids.len) {
+            self.created_ids[self.created_count] = id;
+            self.created_gens[self.created_count] = gen;
+            self.created_count += 1;
+        }
+    }
+
+    pub fn rollbackHandles(self: *ShmCleanupList, handles: anytype) void {
+        var i: usize = 0;
+        while (i < self.created_count) : (i += 1) {
+            handles.dropRaw(self.created_ids[i], self.created_gens[i]) catch {};
+        }
+        self.created_count = 0;
+    }
 
     pub fn trackSlice(self: *ShmCleanupList, s: shm.ShmSlice) !void {
         if (self.slice_count >= self.slices.len) return error.TooManyShmBuffers;
@@ -315,17 +334,18 @@ pub const ShmCleanupList = struct {
         self.out_count += 1;
     }
 
-    pub fn consumeOut(self: *ShmCleanupList, fd: i32) void {
-        if (fd < 0) return;
+    pub fn consumeOut(self: *ShmCleanupList, fd: i32) bool {
+        if (fd < 0) return true;
         var i: usize = 0;
         while (i < self.out_count) : (i += 1) {
             if (self.outs[i].fd == fd) {
                 self.outs[i].fd = -1;
                 self.outs[i].bytes = &.{};
                 self.outs[i].len = 0;
-                return;
+                return true;
             }
         }
+        return false;
     }
 
     pub fn releaseAll(self: *ShmCleanupList) void {
@@ -359,6 +379,18 @@ pub fn typeInList(comptime T: type, comptime list: []const type) bool {
 pub fn isManagedResourcePtr(comptime T: type, comptime resource_types: []const type) bool {
     return switch (@typeInfo(T)) {
         .pointer => |ptr| ptr.size == .one and
+            ptr.sentinel() == null and
+            !ptr.attrs.@"volatile" and
+            !ptr.attrs.@"allowzero" and
+            typeInList(ptr.child, resource_types),
+        else => false,
+    };
+}
+
+pub fn isManagedMutableResourcePtr(comptime T: type, comptime resource_types: []const type) bool {
+    return switch (@typeInfo(T)) {
+        .pointer => |ptr| ptr.size == .one and
+            !ptr.attrs.@"const" and
             ptr.sentinel() == null and
             !ptr.attrs.@"volatile" and
             !ptr.attrs.@"allowzero" and
@@ -857,13 +889,18 @@ pub fn encodeValue(
     if (comptime isResourceFn(T)) {
         const Inner = T.InnerType;
         const handle = try handles.create(Inner, val.value);
+        if (shm_cleanup) |cl| cl.trackCreatedHandle(handle.id, handle.generation);
         try writer.writeInt(u32, handle.id);
         try writer.writeInt(u32, handle.generation);
         return;
     }
     if (comptime isShmOut(T)) {
         var mutable = val;
-        if (shm_cleanup) |cl| cl.consumeOut(mutable.fd);
+        if (shm_cleanup) |cl| {
+            if (mutable.fd >= 0 and !cl.consumeOut(mutable.fd)) {
+                return error.InvalidShmOut;
+            }
+        }
         shm_out_seq.* +%= 1;
         if (shm_out_seq.* == 0) shm_out_seq.* = 1;
         const tag: u64 = (@as(u64, req_id) << 32) | @as(u64, @truncate(shm_out_seq.*));

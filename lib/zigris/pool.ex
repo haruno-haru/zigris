@@ -58,6 +58,10 @@ defmodule Zigris.Pool do
       {sup_opts, worker_opts} = Keyword.split(opts, [:name, :size])
       reg_name = Keyword.get(sup_opts, :name)
 
+      if is_atom(reg_name) and not is_nil(reg_name) do
+        ensure_application_started!()
+      end
+
       case Supervisor.start_link(
              __MODULE__,
              {size, reg_name, worker_opts},
@@ -120,7 +124,7 @@ defmodule Zigris.Pool do
   """
   @spec stop(pool_ref() | atom()) :: :ok
   def stop({:zigris_pool, sup_pid, _slot_table, _size, _counter}) do
-    Supervisor.stop(sup_pid, :normal)
+    safe_stop_sup(sup_pid)
   end
 
   def stop(name) when is_atom(name) do
@@ -129,14 +133,24 @@ defmodule Zigris.Pool do
         if Process.whereis(Zigris.DefaultPoolSupervisor) do
           case DynamicSupervisor.terminate_child(Zigris.DefaultPoolSupervisor, sup_pid) do
             :ok -> :ok
-            {:error, :not_found} -> Supervisor.stop(sup_pid, :normal)
+            {:error, :not_found} -> safe_stop_sup(sup_pid)
           end
         else
-          Supervisor.stop(sup_pid, :normal)
+          safe_stop_sup(sup_pid)
         end
 
       :error ->
         :ok
+    end
+  end
+
+  defp safe_stop_sup(sup_pid) do
+    try do
+      Supervisor.stop(sup_pid, :normal)
+    catch
+      :exit, {:noproc, _} -> :ok
+      :exit, {:normal, _} -> :ok
+      :exit, {:shutdown, _} -> :ok
     end
   end
 
@@ -159,7 +173,20 @@ defmodule Zigris.Pool do
       when is_atom(mod) and is_function(runtime_opts_fun, 0) do
     case resolve_handle_affinity(args) do
       {:handle_worker, worker_pid} ->
-        Session.call_typed(worker_pid, fn_name, args, opts)
+        case whereis(mod) do
+          {:ok, {:zigris_pool, _, slot_table, size, _}} ->
+            case check_pool_membership(slot_table, size, worker_pid) do
+              :ok -> Session.call_typed(worker_pid, fn_name, args, opts)
+              {:error, reason} -> {:infra_error, reason}
+            end
+
+          :error ->
+            if node(worker_pid) == node() and not Process.alive?(worker_pid) do
+              {:infra_error, :stale_handle}
+            else
+              {:infra_error, :wrong_worker_handle}
+            end
+        end
 
       {:error, reason} ->
         {:infra_error, reason}
@@ -198,7 +225,10 @@ defmodule Zigris.Pool do
   def call_typed({:zigris_pool, _sup_pid, slot_table, size, counter}, fn_name, args, opts \\ []) do
     case resolve_handle_affinity(args) do
       {:handle_worker, worker_pid} ->
-        Session.call_typed(worker_pid, fn_name, args, opts)
+        case check_pool_membership(slot_table, size, worker_pid) do
+          :ok -> Session.call_typed(worker_pid, fn_name, args, opts)
+          {:error, reason} -> {:infra_error, reason}
+        end
 
       {:error, reason} ->
         {:infra_error, reason}
@@ -212,14 +242,25 @@ defmodule Zigris.Pool do
   @doc """
   Returns aggregated runtime statistics across all live workers in the pool.
   """
-  @spec stats(pool_ref()) :: {:ok, map()} | {:error, term()}
+  @spec stats(pool_ref() | atom()) :: {:ok, map()} | {:error, term()}
+  def stats(name) when is_atom(name) do
+    case whereis(name) do
+      {:ok, pool_ref} -> stats(pool_ref)
+      :error -> {:error, :pool_unavailable}
+    end
+  end
+
   def stats({:zigris_pool, _sup_pid, slot_table, size, _counter}) do
     per_worker =
       for idx <- 0..(size - 1) do
         case lookup_slot(slot_table, idx) do
           {:ok, pid} ->
             try do
-              Session.stats(pid)
+              case Session.stats(pid) do
+                {:ok, m} when is_map(m) -> {:ok, m}
+                {:error, reason} -> {:error, {:worker_stats_failed, idx, reason}}
+                other -> {:error, {:worker_stats_failed, idx, other}}
+              end
             catch
               :exit, reason -> {:error, {:worker_unavailable, idx, reason}}
             end
@@ -245,6 +286,33 @@ defmodule Zigris.Pool do
            workers: maps
          }}
     end
+  end
+
+  @doc """
+  Queries a live worker in the pool for its runtime `%Zigris.Manifest{}`.
+  """
+  @spec describe(pool_ref() | atom()) :: {:ok, Zigris.Manifest.t()} | {:error, term()}
+  def describe(name) when is_atom(name) do
+    case whereis(name) do
+      {:ok, pool_ref} -> describe(pool_ref)
+      :error -> {:error, :pool_unavailable}
+    end
+  end
+
+  def describe({:zigris_pool, _sup_pid, slot_table, size, _counter}) do
+    Enum.find_value(0..(size - 1), {:error, :pool_unavailable}, fn idx ->
+      case lookup_slot(slot_table, idx) do
+        {:ok, pid} ->
+          try do
+            Session.describe(pid)
+          catch
+            :exit, _ -> nil
+          end
+
+        :error ->
+          nil
+      end
+    end)
   end
 
   @impl true
@@ -295,7 +363,8 @@ defmodule Zigris.Pool do
                     spec = %{
                       id: mod,
                       start: {__MODULE__, :start_supervised, [opts]},
-                      type: :supervisor
+                      type: :supervisor,
+                      restart: :transient
                     }
 
                     case DynamicSupervisor.start_child(Zigris.DefaultPoolSupervisor, spec) do
@@ -339,7 +408,14 @@ defmodule Zigris.Pool do
   end
 
   defp build_pool_ref(sup_pid, size, reg_name) do
-    case reg_name && whereis(reg_name) do
+    named_ref =
+      if is_atom(reg_name) and not is_nil(reg_name) do
+        whereis(reg_name)
+      else
+        :error
+      end
+
+    case named_ref do
       {:ok, pool_ref} ->
         pool_ref
 
@@ -365,9 +441,25 @@ defmodule Zigris.Pool do
 
         case workers do
           [single_pid] when is_pid(single_pid) -> {:handle_worker, single_pid}
+          [_non_pid] -> {:error, :invalid_handle}
           [_ | _] -> {:error, :cross_worker_handles}
         end
     end
+  end
+
+  defp check_pool_membership(slot_table, size, worker_pid) do
+    cond do
+      node(worker_pid) != node() -> {:error, :wrong_worker_handle}
+      worker_in_pool?(slot_table, size, worker_pid) -> :ok
+      not Process.alive?(worker_pid) -> {:error, :stale_handle}
+      true -> {:error, :wrong_worker_handle}
+    end
+  end
+
+  defp worker_in_pool?(slot_table, size, worker_pid) do
+    Enum.any?(0..(size - 1), fn idx ->
+      lookup_slot(slot_table, idx) == {:ok, worker_pid}
+    end)
   end
 
   defp default_pool_size do

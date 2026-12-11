@@ -6,6 +6,8 @@ defmodule Zigris.ShmNif do
 
   alias Zigris.{TargetProfile, Toolchain}
 
+  @valid_target_regex ~r/\A[a-zA-Z0-9._-]+\z/
+
   @doc """
   Loads the OS shared-memory and `SCM_RIGHTS` NIF.
 
@@ -48,20 +50,21 @@ defmodule Zigris.ShmNif do
   """
   @spec precompile(keyword()) :: {:ok, String.t()} | {:skip, term()} | {:error, term()}
   def precompile(opts) when is_list(opts) do
-    output_path = Keyword.fetch!(opts, :output_path)
-    target = resolve_nif_target(opts)
+    output_path = opts |> Keyword.fetch!(:output_path) |> Path.expand()
 
-    if windows_target?(target) do
-      {:skip, :shm_nif_not_used_on_windows}
-    else
-      c_src = find_c_src()
+    with {:ok, target} <- resolve_and_validate_nif_target(opts) do
+      if windows_target?(target) do
+        {:skip, :shm_nif_not_used_on_windows}
+      else
+        c_src = find_c_src()
 
-      with true <-
-             (is_binary(c_src) and File.regular?(c_src)) || {:error, :shm_nif_source_missing},
-           {:ok, erts_include} <- resolve_erts_include_dir(opts),
-           {:ok, zig_bin} <- Toolchain.ensure(opts) do
-        File.mkdir_p!(Path.dirname(output_path))
-        compile_so_atomic(zig_bin, erts_include, c_src, output_path, target)
+        with true <-
+               (is_binary(c_src) and File.regular?(c_src)) || {:error, :shm_nif_source_missing},
+             {:ok, erts_include} <- resolve_erts_include_dir(opts),
+             {:ok, zig_bin} <- Toolchain.ensure(opts) do
+          File.mkdir_p!(Path.dirname(output_path))
+          compile_so_atomic(zig_bin, erts_include, c_src, output_path, target, opts)
+        end
       end
     end
   end
@@ -141,7 +144,7 @@ defmodule Zigris.ShmNif do
             if File.regular?(so_path) do
               {:ok, so_path}
             else
-              compile_so_atomic(zig_bin, erts_include, c_src, so_path, nil)
+              compile_so_atomic(zig_bin, erts_include, c_src, so_path, nil, opts)
             end
           end,
           [node()]
@@ -150,9 +153,15 @@ defmodule Zigris.ShmNif do
     end
   end
 
-  defp compile_so_atomic(zig_bin, erts_include, c_src, so_path, target) do
+  defp compile_so_atomic(zig_bin, erts_include, c_src, so_path, target, opts) do
     nonce = Base.encode16(:crypto.strong_rand_bytes(6), case: :lower)
     tmp_so = "#{so_path}.tmp.#{nonce}"
+
+    cache_root = Zigris.cache_dir(opts)
+    zig_global_cache = Path.join(cache_root, "zig-global-cache")
+    zig_local_cache = Path.join(cache_root, "zig-cache")
+    File.mkdir_p!(zig_global_cache)
+    File.mkdir_p!(zig_local_cache)
 
     is_darwin? =
       if is_binary(target) do
@@ -179,8 +188,13 @@ defmodule Zigris.ShmNif do
       ["cc", "-O2", "-Wall", "-Wextra", "-I", erts_include] ++
         target_flags ++ os_flags ++ ["-o", tmp_so, c_src]
 
+    env = [
+      {"ZIG_GLOBAL_CACHE_DIR", zig_global_cache},
+      {"ZIG_LOCAL_CACHE_DIR", zig_local_cache}
+    ]
+
     try do
-      case System.cmd(zig_bin, args, stderr_to_stdout: true) do
+      case System.cmd(zig_bin, args, stderr_to_stdout: true, env: env) do
         {_, 0} ->
           File.rename!(tmp_so, so_path)
           {:ok, so_path}
@@ -193,16 +207,27 @@ defmodule Zigris.ShmNif do
     end
   end
 
-  defp resolve_nif_target(opts) do
-    cond do
-      is_binary(opts[:target]) and opts[:target] != "" ->
-        opts[:target]
+  defp resolve_and_validate_nif_target(opts) do
+    case Keyword.get(opts, :target) do
+      nil ->
+        case Keyword.get(opts, :target_profile) do
+          %TargetProfile{} = tp -> {:ok, target_from_profile(tp)}
+          nil -> {:ok, nil}
+          other -> {:error, {:invalid_target_profile, other}}
+        end
 
-      match?(%TargetProfile{}, opts[:target_profile]) ->
-        target_from_profile(opts[:target_profile])
+      "" ->
+        {:ok, nil}
 
-      true ->
-        nil
+      t when is_binary(t) ->
+        if Regex.match?(@valid_target_regex, t) and not String.contains?(t, "..") do
+          {:ok, t}
+        else
+          {:error, {:invalid_target, t}}
+        end
+
+      other ->
+        {:error, {:invalid_target, other}}
     end
   end
 
@@ -258,15 +283,23 @@ defmodule Zigris.ShmNif do
   end
 
   # NIF stubs
+  @doc false
   def shm_create_ro(_bin), do: :erlang.nif_error(:nif_not_loaded)
+  @doc false
   def dmabuf_wrap_fd(_fd), do: :erlang.nif_error(:nif_not_loaded)
+  @doc false
   def sideband_listen, do: :erlang.nif_error(:nif_not_loaded)
+  @doc false
   def sideband_accept(_sock, _expected_pid, _timeout_ms), do: :erlang.nif_error(:nif_not_loaded)
+  @doc false
   def sideband_send_fd(_sock, _fd_res, _tag), do: :erlang.nif_error(:nif_not_loaded)
 
+  @doc false
   def sideband_recv_sealed_binary(_sock, _tag, _len, _timeout_ms),
     do: :erlang.nif_error(:nif_not_loaded)
 
+  @doc false
   def sideband_close(_sock), do: :erlang.nif_error(:nif_not_loaded)
+  @doc false
   def shm_fd_close(_fd_res), do: :erlang.nif_error(:nif_not_loaded)
 end

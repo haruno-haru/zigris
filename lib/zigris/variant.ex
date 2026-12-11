@@ -79,17 +79,20 @@ defmodule Zigris.Variant do
     end
   end
 
+  defp target_compatible?(_target_str, %TargetProfile{arch: :unknown}), do: false
+  defp target_compatible?(_target_str, %TargetProfile{os: :unknown}), do: false
+
   defp target_compatible?(target_str, %TargetProfile{arch: arch, os: os, abi: host_abi})
        when is_binary(target_str) do
     arch_str = Atom.to_string(arch)
     os_str = Atom.to_string(os)
 
     case String.split(target_str, "-") do
-      [^arch_str, ^os_str] ->
-        os != :linux
+      [^arch_str, os_part] ->
+        os != :linux and os_part_matches?(os, os_str, os_part)
 
-      [^arch_str, ^os_str, target_abi] ->
-        abi_compatible?(os, host_abi, target_abi)
+      [^arch_str, os_part, target_abi] ->
+        os_part_matches?(os, os_str, os_part) and abi_compatible?(os, host_abi, target_abi)
 
       _ ->
         false
@@ -98,10 +101,20 @@ defmodule Zigris.Variant do
 
   defp target_compatible?(_, _), do: false
 
+  defp os_part_matches?(:macos, "macos", os_part) do
+    os_part == "macos" or String.starts_with?(os_part, "macos.")
+  end
+
+  defp os_part_matches?(_os, os_str, os_part), do: os_part == os_str
+
   # Static musl binaries run on BOTH musl and glibc Linux systems.
   # Dynamic glibc binaries NEVER run on musl-only systems (e.g. Alpine/Nerves),
   # and require host glibc >= binary target glibc version.
   defp abi_compatible?(:linux, :musl, target_abi) do
+    String.starts_with?(target_abi, "musl")
+  end
+
+  defp abi_compatible?(:linux, :unknown, target_abi) do
     String.starts_with?(target_abi, "musl")
   end
 
@@ -110,21 +123,22 @@ defmodule Zigris.Variant do
       String.starts_with?(target_abi, "musl") ->
         true
 
-      target_abi == "gnu" ->
+      target_abi in ["gnu", "gnueabi", "gnueabihf"] ->
         true
 
-      String.starts_with?(target_abi, "gnu.") ->
-        req_ver = String.replace_prefix(target_abi, "gnu.", "")
-        glibc_version_compatible?(host_ver, req_ver)
+      match = Regex.run(~r/\Agnu(?:eabihf|eabi)?\.(\d+\.\d+)\z/, target_abi) ->
+        glibc_version_compatible?(host_ver, Enum.at(match, 1))
 
       true ->
         false
     end
   end
 
+  defp abi_compatible?(:macos, _host_abi, target_abi), do: target_abi in ["none", ""]
+  defp abi_compatible?(:windows, _host_abi, target_abi), do: target_abi in ["gnu", "msvc"]
   defp abi_compatible?(_os, _host_abi, _target_abi), do: true
 
-  defp glibc_version_compatible?(nil, _req_ver), do: true
+  defp glibc_version_compatible?(nil, _req_ver), do: false
 
   defp glibc_version_compatible?(host_ver, req_ver) do
     case {parse_semver_pair(host_ver), parse_semver_pair(req_ver)} do

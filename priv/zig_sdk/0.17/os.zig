@@ -33,7 +33,18 @@ const Win32 = if (is_windows) struct {
     pub const FILE_SHARE_WRITE: DWORD = 0x00000002;
     pub const OPEN_EXISTING: DWORD = 3;
     pub const FILE_ATTRIBUTE_NORMAL: DWORD = 0x80;
+    pub const DUPLICATE_SAME_ACCESS: DWORD = 0x00000002;
 
+    pub extern "kernel32" fn GetCurrentProcess() callconv(.winapi) HANDLE;
+    pub extern "kernel32" fn DuplicateHandle(
+        hSourceProcessHandle: HANDLE,
+        hSourceHandle: HANDLE,
+        hTargetProcessHandle: HANDLE,
+        lpTargetHandle: *HANDLE,
+        dwDesiredAccess: DWORD,
+        bInheritHandle: BOOL,
+        dwOptions: DWORD,
+    ) callconv(.winapi) BOOL;
     pub extern "kernel32" fn GetStdHandle(nStdHandle: DWORD) callconv(.winapi) ?HANDLE;
     pub extern "kernel32" fn SetStdHandle(nStdHandle: DWORD, hHandle: HANDLE) callconv(.winapi) BOOL;
     pub extern "kernel32" fn CreatePipe(
@@ -84,6 +95,7 @@ const Win32 = if (is_windows) struct {
     ) callconv(.winapi) DWORD;
     pub extern "kernel32" fn SetThreadStackGuarantee(stack_size_in_bytes: *DWORD) callconv(.winapi) BOOL;
     pub extern "c" fn _open_osfhandle(osfhandle: isize, flags: c_int) c_int;
+    pub extern "c" fn _get_osfhandle(fd: c_int) isize;
     pub extern "c" fn _dup2(fd1: c_int, fd2: c_int) c_int;
     pub extern "c" fn _close(fd: c_int) c_int;
 } else struct {};

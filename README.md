@@ -41,6 +41,8 @@ Mix.install([
 
 Zigris automatically downloads and caches its pinned Zig toolchain (`0.17.1`,
 verified by SHA-256) on first compile. You do not need a system Zig installation.
+Post-quantum artifact signing (`:mldsa87` / `:slh_dsa_*`) uses Erlang/OTP `:crypto`
+built against OpenSSL 3.5+ (OTP 28+ / 29).
 
 ## Quick start
 
@@ -214,11 +216,12 @@ falls back to `%Zigris.Tensor{type, shape, data}`.
 Production releases, Burrito executables, and Nerves firmware never need a Zig
 compiler on target machines.
 
-Generate a CNSA 2.0 ML-DSA-87 signing keypair and bundle cross-compiled workers
+Generate a CNSA 2.0 ML-DSA-87 signing keypair (outside `priv/` so the private
+signing key is never packaged into releases) and bundle cross-compiled workers
 into your release:
 
 ```sh
-mix zigris.keygen --out priv/zigris/keys --alg mldsa87
+mix zigris.keygen --out keys --alg mldsa87
 ```
 
 ```elixir
@@ -228,11 +231,20 @@ releases: [
     steps: [:assemble, &Zigris.Release.bundle/1]
   ]
 ]
+
+# config/config.exs
+config :zigris,
+  profiles: [
+    arm64_linux: [target: "aarch64-linux-musl", cpu: "generic+neon+crc+crypto"],
+    x86_64_linux: [target: "x86_64-linux-musl", cpu: "x86_64_v2"]
+  ],
+  release_workers: [{MyApp.Vision, [:arm64_linux, :x86_64_linux]}],
+  release_signing_key: "keys/signing.key.json"
 ```
 
-Configure `otp_app:` and `trusted_keys:` on your worker module so production
-nodes verify the PQC signature and pick the best-fit binary from
-`priv/zigris/workers/` at boot.
+Configure `otp_app:` and `trusted_keys:` (pointing to `trusted.pub.json`) on your
+worker module so production nodes verify the PQC signature and pick the best-fit
+binary from `priv/zigris/workers/` at boot.
 
 To push a signed worker live to an edge node (such as a Nerves ARM64 board)
 without reflashing firmware, run `Zigris.Edge.Receiver` on the device and push
@@ -248,12 +260,12 @@ children = [
 
 # From your build host: probes edge CPU, cross-compiles, signs (ML-DSA-87), and hot-swaps
 {:ok, _info} =
-  Zigris.Edge.push(:"nerves@172.31.27.241", MyApp.Vision,
+  Zigris.Edge.push(:"nerves@nerves.local", MyApp.Vision,
     name: :vision,
-    pqc_key_path: "priv/zigris/keys/signing.key.json"
+    pqc_key_path: "keys/signing.key.json"
   )
 
-Zigris.Edge.call!(:"nerves@172.31.27.241", :vision, "relu_scale", [tensor, 2.5])
+Zigris.Edge.call!(:"nerves@nerves.local", :vision, "relu_scale", [tensor, 2.5])
 ```
 
 On Linux, workers default to a deny-by-default `Policy.pure` sandbox backed by
@@ -272,9 +284,9 @@ At runtime, each worker runs inside a supervised `Zigris.Session` managing an
 isolated OS process over a framed little-endian binary protocol. Standard
 `stdout` from C/Zig libraries is redirected into a crash capture ring so stray
 `printf` calls can never corrupt RPC frames. When a payload is `>= 64 KiB`, an
-authenticated `AF_UNIX` `SCM_RIGHTS` sideband transfers sealed shared memory
-(`memfd` on Linux, read-only `shm_open` on macOS) instead of copying bytes over
-pipes.
+authenticated `AF_UNIX` `SCM_RIGHTS` sideband transfers shared memory
+(kernel-sealed `memfd` on Linux, `shm_open` on macOS) instead of copying bytes
+over pipes.
 
 ## Examples
 

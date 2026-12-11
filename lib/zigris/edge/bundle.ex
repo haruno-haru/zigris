@@ -12,8 +12,8 @@ defmodule Zigris.Edge.Bundle do
 
   @magic "ZREDGE01"
   @default_max_binary_bytes 32 * 1024 * 1024
-  @valid_name_regex ~r/^[a-z][a-z0-9_-]{0,63}$/
-  @hex64_regex ~r/^[0-9a-fA-F]{64}$/
+  @valid_name_regex ~r/\A[a-z][a-z0-9_-]{0,63}\z/
+  @hex64_regex ~r/\A[0-9a-fA-F]{64}\z/
 
   @type t :: %__MODULE__{
           version: pos_integer(),
@@ -35,7 +35,7 @@ defmodule Zigris.Edge.Bundle do
             binary: <<>>
 
   @doc """
-  Validates a logical edge deployment name (strict slug: `^[a-z][a-z0-9_-]{0,63}$`).
+  Validates a logical edge deployment name (strict slug: `\\A[a-z][a-z0-9_-]{0,63}\\z`).
   """
   @spec validate_name(atom() | String.t()) :: {:ok, String.t()} | {:error, term()}
   def validate_name(name) when is_atom(name) and not is_nil(name) and not is_boolean(name) do
@@ -63,7 +63,7 @@ defmodule Zigris.Edge.Bundle do
          {:ok, bin} <- File.read(binary_path),
          {:ok, manifest} <- Manifest.extract_from_binary(bin),
          sha = :crypto.hash(:sha256, bin) |> Base.encode16(case: :lower),
-         {:ok, env} <- PQC.sign_artifact(pqc_keypair, sha, manifest.abi_hash) do
+         {:ok, env} <- PQC.sign_artifact(pqc_keypair, sha, manifest.abi_hash, scope: slug) do
       {:ok,
        %__MODULE__{
          version: 1,
@@ -93,11 +93,12 @@ defmodule Zigris.Edge.Bundle do
       when is_binary(name) and is_binary(target) and is_binary(abi_hash) and
              is_binary(sha) and is_binary(sig_json) and is_binary(bin) do
     with {:ok, _} <- validate_name(name),
-         true <- byte_size(target) <= 255 || {:error, :invalid_target_length},
+         true <- byte_size(target) in 1..255 || {:error, :invalid_target_length},
          true <- Regex.match?(@hex64_regex, abi_hash) || {:error, :invalid_abi_hash},
          true <- Regex.match?(@hex64_regex, sha) || {:error, :invalid_binary_sha256},
          true <-
-           byte_size(sig_json) <= PQC.max_envelope_bytes() || {:error, :envelope_too_large} do
+           byte_size(sig_json) <= PQC.max_envelope_bytes() || {:error, :envelope_too_large},
+         true <- byte_size(bin) > 0 || {:error, :empty_bundle_binary} do
       encoded =
         IO.iodata_to_binary([
           @magic,
@@ -125,8 +126,13 @@ defmodule Zigris.Edge.Bundle do
   returning `%Zigris.Edge.Bundle{}`.
   """
   @spec decode(binary(), keyword()) :: {:ok, t()} | {:error, term()}
-  def decode(raw, opts \\ []) when is_binary(raw) do
-    max_bin = Keyword.get(opts, :max_binary_bytes, @default_max_binary_bytes)
+  def decode(raw, opts \\ []) when is_binary(raw) and is_list(opts) do
+    max_bin =
+      case Keyword.get(opts, :max_binary_bytes, @default_max_binary_bytes) do
+        n when is_integer(n) and n > 0 -> n
+        _ -> @default_max_binary_bytes
+      end
+
     max_sig = PQC.max_envelope_bytes()
 
     with <<@magic, 1::16-little, name_len::16-little, rest::binary>> <- raw,

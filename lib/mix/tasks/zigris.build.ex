@@ -8,19 +8,23 @@ defmodule Mix.Tasks.Zigris.Build do
 
   ## Usage
 
-      mix zigris.build zig/image_ops.zig --profiles orangepi_zero3w,arm64_portable --sign priv/zigris/keys/signing.key.json
-      mix zigris.build MyApp.Vision --profiles orangepi_zero3w --optimize release_fast --sign priv/zigris/keys/signing.key.json
-      mix zigris.build --nif [--target aarch64-linux-gnu.2.31] [--erts-include /path/to/erts/include] [--out priv/zigris_shm_nif.so]
+      mix zigris.build zig/image_ops.zig --profiles orangepi_zero3w,arm64_portable --sign keys/signing.key.json
+      mix zigris.build MyApp.Vision --profiles orangepi_zero3w --optimize release_fast --sign keys/signing.key.json
+      mix zigris.build --nif [--target aarch64-linux-gnu.2.31] [--erts-include /path/to/erts/include] [--out path/to/zigris_shm_nif.so]
   """
 
   use Mix.Task
 
+  @requirements ["app.config"]
+
   alias Zigris.{PQC, Precompiled, ShmNif}
+
+  @valid_subdir_regex ~r/\A[a-zA-Z0-9][a-zA-Z0-9._-]*\z/
 
   @impl true
   def run(args) do
-    {opts, pos, _} =
-      OptionParser.parse(args,
+    {opts, pos} =
+      OptionParser.parse!(args,
         strict: [
           profiles: :string,
           out: :string,
@@ -41,7 +45,7 @@ defmodule Mix.Tasks.Zigris.Build do
   end
 
   defp run_nif_build(opts) do
-    out_path = opts[:out] || Path.join(["priv", "zigris_shm_nif.so"])
+    out_path = opts[:out] || Path.join(Application.app_dir(:zigris, "priv"), "zigris_shm_nif.so")
 
     nif_opts =
       [output_path: out_path]
@@ -95,7 +99,20 @@ defmodule Mix.Tasks.Zigris.Build do
           str |> String.split(",", trim: true) |> Enum.map(&String.to_atom/1)
       end
 
-    out_dir = opts[:out] || Path.join(["priv", "zigris", "workers", default_subdir])
+    out_dir =
+      case opts[:out] do
+        dir when is_binary(dir) ->
+          dir
+
+        nil ->
+          unless is_binary(default_subdir) and Regex.match?(@valid_subdir_regex, default_subdir) do
+            Mix.raise(
+              "Invalid worker subdirectory #{inspect(default_subdir)}; pass --out explicitly."
+            )
+          end
+
+          Path.join(["priv", "zigris", "workers", default_subdir])
+      end
 
     optimize =
       case opts[:optimize] do

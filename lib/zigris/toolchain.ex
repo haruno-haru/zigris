@@ -48,9 +48,18 @@ defmodule Zigris.Toolchain do
     }
   }
 
+  @valid_version_regex ~r/\A\d+\.\d+\.\d+\z/
+  @max_http_redirects 5
+
+  @doc """
+  Returns the table of pinned Zig release URLs and SHA-256 checksums.
+  """
   @spec releases() :: map()
   def releases, do: @releases
 
+  @doc """
+  Extracts the `major.minor` series string (e.g. `"0.17"`) from a Zig semver version.
+  """
   @spec minor_series(String.t()) :: String.t()
   def minor_series(version) when is_binary(version) do
     case String.split(version, ".") do
@@ -59,6 +68,9 @@ defmodule Zigris.Toolchain do
     end
   end
 
+  @doc """
+  Detects the current host's Zig platform identifier (e.g. `"aarch64-macos"`, `"x86_64-linux"`).
+  """
   @spec host_platform() :: {:ok, String.t()} | {:error, {:unsupported_host, term()}}
   def host_platform do
     arch_str = :erlang.system_info(:system_architecture) |> List.to_string()
@@ -76,6 +88,9 @@ defmodule Zigris.Toolchain do
 
         String.starts_with?(arch_str, "arm") ->
           "arm"
+
+        arch_str == "win32" or match?({:win32, _}, :os.type()) ->
+          detect_windows_arch()
 
         true ->
           nil
@@ -96,10 +111,27 @@ defmodule Zigris.Toolchain do
     end
   end
 
+  defp detect_windows_arch do
+    raw =
+      (System.get_env("PROCESSOR_ARCHITEW6432") || System.get_env("PROCESSOR_ARCHITECTURE") || "")
+      |> String.upcase()
+
+    cond do
+      raw in ["AMD64", "X86_64", "X64"] -> "x86_64"
+      raw in ["ARM64", "AARCH64"] -> "aarch64"
+      true -> nil
+    end
+  end
+
+  @doc """
+  Ensures the requested Zig compiler binary is available locally (downloading and
+  SHA-256-verifying the pinned toolchain into the cache directory when needed).
+  """
   @spec ensure(keyword()) :: {:ok, String.t()} | {:error, term()}
   def ensure(opts \\ []) do
     version =
       opts[:version] ||
+        opts[:zig_version] ||
         Application.get_env(:zigris, :zig_version) ||
         Zigris.default_zig_version()
 
@@ -117,21 +149,38 @@ defmodule Zigris.Toolchain do
         end
 
       _ ->
-        ensure_cached(version, opts)
+        with :ok <- validate_version(version) do
+          ensure_cached(version, opts)
+        end
     end
   end
 
+  @doc """
+  Returns the path to the bundled Zigris Zig SDK matching `version`'s `major.minor` series.
+  """
   @spec sdk_dir(String.t()) :: {:ok, String.t()} | {:error, {:unsupported_zig_minor, String.t()}}
   def sdk_dir(version) when is_binary(version) do
-    minor = minor_series(version)
-    dir = Path.join([Application.app_dir(:zigris, "priv"), "zig_sdk", minor])
+    with :ok <- validate_version(version) do
+      minor = minor_series(version)
+      dir = Path.join([Application.app_dir(:zigris, "priv"), "zig_sdk", minor])
 
-    if File.dir?(dir) do
-      {:ok, dir}
-    else
-      {:error, {:unsupported_zig_minor, minor}}
+      if File.dir?(dir) do
+        {:ok, dir}
+      else
+        {:error, {:unsupported_zig_minor, minor}}
+      end
     end
   end
+
+  defp validate_version(version) when is_binary(version) do
+    if Regex.match?(@valid_version_regex, version) do
+      :ok
+    else
+      {:error, {:invalid_zig_version, version}}
+    end
+  end
+
+  defp validate_version(other), do: {:error, {:invalid_zig_version, other}}
 
   defp resolve_system_zig do
     case System.find_executable("zig") do
@@ -255,28 +304,71 @@ defmodule Zigris.Toolchain do
   defp fetch_via_httpc(url, dest_path) do
     {:ok, _} = Application.ensure_all_started(:inets)
     {:ok, _} = Application.ensure_all_started(:ssl)
+    do_fetch_via_httpc(url, dest_path, @max_http_redirects)
+  end
 
-    http_opts = [
-      ssl: [
-        verify: :verify_peer,
-        cacerts: apply(:public_key, :cacerts_get, []),
-        customize_hostname_check: [
-          match_fun: apply(:public_key, :pkix_verify_hostname_match_fun, [:https])
-        ]
-      ],
-      timeout: 300_000,
-      connect_timeout: 30_000
-    ]
+  defp do_fetch_via_httpc(_url, _dest_path, redirects_left) when redirects_left < 0 do
+    {:error, {:download_failed, :too_many_redirects}}
+  end
 
-    case apply(:httpc, :request, [
-           :get,
-           {String.to_charlist(url), []},
-           http_opts,
-           [stream: String.to_charlist(dest_path)]
-         ]) do
-      {:ok, :saved_to_file} -> :ok
-      {:ok, {{_, status, _}, _, _}} -> {:error, {:http_status, status}}
-      {:error, reason} -> {:error, {:download_failed, reason}}
+  defp do_fetch_via_httpc(url, dest_path, redirects_left) do
+    with :ok <- validate_https_url(url) do
+      http_opts = [
+        autoredirect: false,
+        ssl: [
+          verify: :verify_peer,
+          cacerts: apply(:public_key, :cacerts_get, []),
+          customize_hostname_check: [
+            match_fun: apply(:public_key, :pkix_verify_hostname_match_fun, [:https])
+          ]
+        ],
+        timeout: 300_000,
+        connect_timeout: 30_000
+      ]
+
+      case apply(:httpc, :request, [
+             :get,
+             {String.to_charlist(url), []},
+             http_opts,
+             [stream: String.to_charlist(dest_path)]
+           ]) do
+        {:ok, :saved_to_file} ->
+          :ok
+
+        {:ok, {{_, status, _}, headers, _}} when status in [301, 302, 303, 307, 308] ->
+          File.rm(dest_path)
+
+          case find_header(headers, "location") do
+            nil ->
+              {:error, {:http_redirect_missing_location, status}}
+
+            next_url ->
+              resolved = resolve_redirect_url(url, next_url)
+              do_fetch_via_httpc(resolved, dest_path, redirects_left - 1)
+          end
+
+        {:ok, {{_, status, _}, _, _}} ->
+          File.rm(dest_path)
+          {:error, {:http_status, status}}
+
+        {:error, reason} ->
+          File.rm(dest_path)
+          {:error, {:download_failed, reason}}
+      end
+    end
+  end
+
+  defp find_header(headers, target_name) do
+    Enum.find_value(headers, fn {k, v} ->
+      if String.downcase(to_string(k)) == target_name, do: to_string(v), else: nil
+    end)
+  end
+
+  defp resolve_redirect_url(base_url, location) do
+    if String.starts_with?(location, "http://") or String.starts_with?(location, "https://") do
+      location
+    else
+      URI.merge(URI.parse(base_url), URI.parse(location)) |> URI.to_string()
     end
   end
 
@@ -351,10 +443,25 @@ defmodule Zigris.Toolchain do
         :ok
 
       {:error, _} ->
-        if File.regular?(Path.join(install_dir, exe_name)) do
-          :ok
-        else
-          {:error, {:promote_failed, install_dir}}
+        cond do
+          File.regular?(Path.join(install_dir, exe_name)) ->
+            :ok
+
+          File.dir?(install_dir) ->
+            # Recover from a stale empty directory left behind by an interrupted download
+            case File.rmdir(install_dir) do
+              :ok ->
+                case File.rename(stage_dir, install_dir) do
+                  :ok -> :ok
+                  {:error, _} -> {:error, {:promote_failed, install_dir}}
+                end
+
+              {:error, _} ->
+                {:error, {:promote_failed, install_dir}}
+            end
+
+          true ->
+            {:error, {:promote_failed, install_dir}}
         end
     end
   end

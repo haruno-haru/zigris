@@ -436,7 +436,14 @@ const PosixImpl = if (!os.is_windows) struct {
 
             const top = main_stack_top;
             var fp = ctx.getFp();
-            if (top > 4 * 1024 * 1024 and fp <= top and (top - fp) < 4 * 1024 * 1024) {
+            // Skip raw frame-pointer walking in ReleaseFast/ReleaseSmall (may omit FP) or
+            // when a SIGSEGV fault address sits near FP (e.g. stack overflow guard page).
+            const fp_safe_mode = comptime (builtin.mode == .debug or builtin.mode == .safe);
+            const near_fault = if (fault_addr) |fa|
+                (fa >= fp and (fa - fp) < 65536) or (fp >= fa and (fp - fa) < 65536)
+            else
+                false;
+            if (fp_safe_mode and !near_fault and top > 4 * 1024 * 1024 and fp <= top and (top - fp) < 4 * 1024 * 1024) {
                 var depth: usize = 0;
                 while (depth < 24 and fp != 0 and (fp & (@alignOf(usize) - 1)) == 0 and fp + 2 * @sizeOf(usize) <= top) : (depth += 1) {
                     const frame_ptr: [*]const usize = @ptrFromInt(fp);
@@ -475,8 +482,20 @@ const WindowsImpl = if (os.is_windows) struct {
         if (h_in == win.INVALID_HANDLE_VALUE or h_out == win.INVALID_HANDLE_VALUE) {
             return error.StdHandleFailed;
         }
-        rpc_in = h_in;
-        rpc_out = h_out;
+        // Duplicate private non-inheritable RPC handles BEFORE touching CRT fds 0/1,
+        // because _dup2(..., 0/1) closes the underlying handles of CRT fds 0 and 1.
+        const proc = k32.GetCurrentProcess();
+        var dup_in: win.HANDLE = win.INVALID_HANDLE_VALUE;
+        var dup_out: win.HANDLE = win.INVALID_HANDLE_VALUE;
+        if (k32.DuplicateHandle(proc, h_in, proc, &dup_in, 0, 0, k32.DUPLICATE_SAME_ACCESS) == 0) {
+            return error.StdHandleFailed;
+        }
+        if (k32.DuplicateHandle(proc, h_out, proc, &dup_out, 0, 0, k32.DUPLICATE_SAME_ACCESS) == 0) {
+            _ = k32.CloseHandle(dup_in);
+            return error.StdHandleFailed;
+        }
+        rpc_in = dup_in;
+        rpc_out = dup_out;
 
         // Reserve 32 KiB guaranteed stack space so VEH can emit frames on EXCEPTION_STACK_OVERFLOW
         var stack_guarantee: u32 = 32 * 1024;
@@ -493,11 +512,14 @@ const WindowsImpl = if (os.is_windows) struct {
             null,
         );
         if (nul != win.INVALID_HANDLE_VALUE) {
-            _ = k32.SetStdHandle(k32.STD_INPUT_HANDLE, nul);
             const crt_nul = k32._open_osfhandle(@intCast(@intFromPtr(nul)), 0);
             if (crt_nul >= 0) {
                 _ = k32._dup2(crt_nul, 0);
                 if (crt_nul != 0) _ = k32._close(crt_nul);
+                const fd0_h = k32._get_osfhandle(0);
+                if (fd0_h != -1) _ = k32.SetStdHandle(k32.STD_INPUT_HANDLE, @ptrFromInt(@as(usize, @bitCast(fd0_h))));
+            } else {
+                _ = k32.SetStdHandle(k32.STD_INPUT_HANDLE, nul);
             }
         }
 
@@ -506,13 +528,18 @@ const WindowsImpl = if (os.is_windows) struct {
         var pipe_w: win.HANDLE = win.INVALID_HANDLE_VALUE;
         if (k32.CreatePipe(&pipe_r, &pipe_w, null, 16384) != 0) {
             capture_read_handle = pipe_r;
-            _ = k32.SetStdHandle(k32.STD_OUTPUT_HANDLE, pipe_w);
-            _ = k32.SetStdHandle(k32.STD_ERROR_HANDLE, pipe_w);
             const crt_w = k32._open_osfhandle(@intCast(@intFromPtr(pipe_w)), 0);
             if (crt_w >= 0) {
                 _ = k32._dup2(crt_w, 1);
                 _ = k32._dup2(crt_w, 2);
                 if (crt_w != 1 and crt_w != 2) _ = k32._close(crt_w);
+                const fd1_h = k32._get_osfhandle(1);
+                const fd2_h = k32._get_osfhandle(2);
+                if (fd1_h != -1) _ = k32.SetStdHandle(k32.STD_OUTPUT_HANDLE, @ptrFromInt(@as(usize, @bitCast(fd1_h))));
+                if (fd2_h != -1) _ = k32.SetStdHandle(k32.STD_ERROR_HANDLE, @ptrFromInt(@as(usize, @bitCast(fd2_h))));
+            } else {
+                _ = k32.SetStdHandle(k32.STD_OUTPUT_HANDLE, pipe_w);
+                _ = k32.SetStdHandle(k32.STD_ERROR_HANDLE, pipe_w);
             }
         }
 

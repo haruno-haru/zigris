@@ -17,7 +17,7 @@ defmodule Zigris.Session do
   use GenServer
   require Logger
 
-  alias Zigris.{Crash, Handle, Manifest, Policy, ShmNif, Wire}
+  alias Zigris.{Application, Crash, Handle, Manifest, Policy, ShmNif, Wire}
 
   @default_call_timeout 5_000
   @default_max_crashes {5, 60_000}
@@ -52,6 +52,7 @@ defmodule Zigris.Session do
                          :mmap_failed,
                          :memfd_seal_failed,
                          :too_many_shm_buffers,
+                         :invalid_shm_out,
                          :access_denied,
                          :permission_denied,
                          :invalid_tensor_shape
@@ -66,6 +67,7 @@ defmodule Zigris.Session do
     :allowed_errors,
     :uses_shm?,
     :callbacks,
+    :pool_slot,
     :pool_table,
     :port,
     :os_pid,
@@ -90,19 +92,45 @@ defmodule Zigris.Session do
     :call_timeout_ms
   ]
 
+  @doc """
+  Starts an isolated `Zigris.Session` GenServer backed by a dedicated OS worker process.
+  """
   @spec start_link(keyword()) :: GenServer.on_start()
   def start_link(opts) when is_list(opts) do
     {gen_opts, worker_opts} = Keyword.split(opts, [:name])
     GenServer.start_link(__MODULE__, worker_opts, gen_opts)
   end
 
+  @doc """
+  Stops the worker session cleanly, terminating its OS worker process.
+  """
   @spec stop(GenServer.server()) :: :ok
   def stop(server), do: GenServer.stop(server, :normal)
+
+  @doc false
+  @spec session_process?(term()) :: boolean()
+  def session_process?(target) do
+    pid =
+      case target do
+        p when is_pid(p) -> p
+        a when is_atom(a) -> Process.whereis(a)
+        {:via, _, _} = v -> GenServer.whereis(v)
+        {:global, _} = g -> GenServer.whereis(g)
+        _ -> nil
+      end
+
+    table = Application.sessions_table()
+
+    is_pid(pid) and :ets.whereis(table) != :undefined and :ets.member(table, pid)
+  end
 
   @doc false
   @spec pool_table(GenServer.server()) :: {:ok, :ets.tid() | nil}
   def pool_table(server), do: GenServer.call(server, :__pool_table__, 5_000)
 
+  @doc """
+  Invokes an exported Zig function on the session, returning `{:ok, value} | {:error, reason}`.
+  """
   @spec call(GenServer.server(), String.t() | atom(), [term()], keyword()) ::
           {:ok, term()} | {:error, term()}
   def call(server, fn_name, args, opts \\ []) do
@@ -119,47 +147,62 @@ defmodule Zigris.Session do
   def call_typed(server, fn_name, args, opts \\ []) do
     req_timeout = Keyword.get(opts, :timeout)
     on_event = Keyword.get(opts, :on_event)
-    callers = [self() | List.wrap(Process.get(:"$callers"))]
 
-    gen_timeout =
-      case req_timeout do
-        :infinity -> :infinity
-        ms when is_integer(ms) and ms > 0 -> ms + 2_000
-        nil -> :infinity
-      end
+    cond do
+      not valid_req_timeout?(req_timeout) ->
+        {:infra_error, {:invalid_timeout, req_timeout}}
 
-    raw =
-      try do
-        if is_function(on_event, 2) do
-          call_with_event_callback(
-            server,
-            to_string(fn_name),
-            args,
-            callers,
-            req_timeout,
-            gen_timeout,
-            on_event
-          )
-        else
-          GenServer.call(
-            server,
-            {:rpc_call, to_string(fn_name), args, self(), callers, req_timeout},
-            gen_timeout
-          )
+      on_event != nil and not is_function(on_event, 2) ->
+        {:infra_error, {:invalid_on_event, on_event}}
+
+      true ->
+        callers = [self() | List.wrap(Process.get(:"$callers"))]
+
+        gen_timeout =
+          case req_timeout do
+            :infinity -> :infinity
+            ms when is_integer(ms) and ms > 0 -> ms + 2_000
+            nil -> :infinity
+          end
+
+        raw =
+          try do
+            if is_function(on_event, 2) do
+              call_with_event_callback(
+                server,
+                to_string(fn_name),
+                args,
+                callers,
+                req_timeout,
+                gen_timeout,
+                on_event
+              )
+            else
+              GenServer.call(
+                server,
+                {:rpc_call, to_string(fn_name), args, self(), callers, req_timeout},
+                gen_timeout
+              )
+            end
+          catch
+            :exit, {:timeout, _} -> {:infra_error, {:call_timeout, req_timeout}}
+            :exit, {:noproc, _} -> {:infra_error, :worker_not_running}
+            :exit, {reason, _} -> {:infra_error, {:worker_exited, reason}}
+          end
+
+        case raw do
+          {:ok, _} = ok -> ok
+          {:zig_error, _} = zerr -> zerr
+          {:infra_error, _} = ierr -> ierr
+          {:error, reason} -> {:infra_error, reason}
         end
-      catch
-        :exit, {:timeout, _} -> {:infra_error, {:call_timeout, req_timeout}}
-        :exit, {:noproc, _} -> {:infra_error, :worker_not_running}
-        :exit, {reason, _} -> {:infra_error, {:worker_exited, reason}}
-      end
-
-    case raw do
-      {:ok, _} = ok -> ok
-      {:zig_error, _} = zerr -> zerr
-      {:infra_error, _} = ierr -> ierr
-      {:error, reason} -> {:infra_error, reason}
     end
   end
+
+  defp valid_req_timeout?(nil), do: true
+  defp valid_req_timeout?(:infinity), do: true
+  defp valid_req_timeout?(ms) when is_integer(ms) and ms > 0, do: true
+  defp valid_req_timeout?(_), do: false
 
   defp call_with_event_callback(
          server,
@@ -170,19 +213,24 @@ defmodule Zigris.Session do
          gen_timeout,
          on_event
        ) do
-    pid =
+    target =
       case server do
         p when is_pid(p) -> p
+        {name, node} when is_atom(name) and is_atom(node) -> {name, node}
         other -> GenServer.whereis(other)
       end
 
-    if is_nil(pid) do
+    if is_nil(target) do
       exit({:noproc, {__MODULE__, :call, [server]}})
     end
 
     call_ref = make_ref()
-    mref = Process.monitor(pid)
-    GenServer.cast(pid, {:rpc_call_stream, call_ref, fn_name, args, self(), callers, req_timeout})
+    mref = Process.monitor(target)
+
+    GenServer.cast(
+      target,
+      {:rpc_call_stream, call_ref, fn_name, args, self(), callers, req_timeout}
+    )
 
     deadline =
       case gen_timeout do
@@ -191,13 +239,13 @@ defmodule Zigris.Session do
       end
 
     try do
-      receive_stream_loop(pid, mref, call_ref, deadline, on_event)
+      receive_stream_loop(target, mref, call_ref, deadline, on_event)
     after
       Process.demonitor(mref, [:flush])
     end
   end
 
-  defp receive_stream_loop(pid, mref, call_ref, deadline, on_event) do
+  defp receive_stream_loop(target, mref, call_ref, deadline, on_event) do
     wait_ms =
       case deadline do
         :infinity -> :infinity
@@ -207,37 +255,52 @@ defmodule Zigris.Session do
     receive do
       {:zigris_event, ^call_ref, topic, body} ->
         on_event.(topic, body)
-        receive_stream_loop(pid, mref, call_ref, deadline, on_event)
+        receive_stream_loop(target, mref, call_ref, deadline, on_event)
 
       {:zigris_reply, ^call_ref, reply} ->
         reply
 
-      {:DOWN, ^mref, :process, ^pid, reason} ->
-        exit({reason, {__MODULE__, :call, [pid]}})
+      {:DOWN, ^mref, :process, _monitored, reason} ->
+        exit({reason, {__MODULE__, :call, [target]}})
     after
       wait_ms ->
-        exit({:timeout, {__MODULE__, :call, [pid]}})
+        exit({:timeout, {__MODULE__, :call, [target]}})
     end
   end
 
+  @doc """
+  Releases an opaque `%Zigris.Handle{}` on its owning worker session.
+  """
   @spec drop_handle(Handle.t()) :: :ok | {:error, term()}
   def drop_handle(%Handle{worker: worker} = handle) when is_pid(worker) do
     drop_handle(worker, handle)
   end
 
+  @doc """
+  Releases an opaque `%Zigris.Handle{}` on `server`.
+  """
   @spec drop_handle(GenServer.server(), Handle.t()) :: :ok | {:error, term()}
   def drop_handle(server, %Handle{} = handle) do
-    GenServer.call(server, {:drop_handle, handle}, @default_call_timeout + 1_000)
+    callers = [self() | List.wrap(Process.get(:"$callers"))]
+    GenServer.call(server, {:drop_handle, handle, callers}, @default_call_timeout + 1_000)
   end
 
+  @doc """
+  Returns live runtime metrics (active handles, total calls, arena peak, sandbox and SHM status).
+  """
   @spec stats(GenServer.server()) :: {:ok, map()} | {:error, term()}
   def stats(server) do
-    GenServer.call(server, :sys_stats, @default_call_timeout + 1_000)
+    callers = [self() | List.wrap(Process.get(:"$callers"))]
+    GenServer.call(server, {:sys_stats, callers}, @default_call_timeout + 1_000)
   end
 
+  @doc """
+  Fetches the live `%Zigris.Manifest{}` directly from the running worker process.
+  """
   @spec describe(GenServer.server()) :: {:ok, Manifest.t()} | {:error, term()}
   def describe(server) do
-    GenServer.call(server, :sys_describe, @default_call_timeout + 1_000)
+    callers = [self() | List.wrap(Process.get(:"$callers"))]
+    GenServer.call(server, {:sys_describe, callers}, @default_call_timeout + 1_000)
   end
 
   # -- GenServer callbacks --
@@ -246,14 +309,16 @@ defmodule Zigris.Session do
   def init(opts) do
     Process.flag(:trap_exit, true)
 
-    pool_table =
+    pool_slot =
       case Keyword.get(opts, :pool_slot) do
-        {tid, slot_idx} when is_integer(slot_idx) ->
-          :ets.insert(tid, {slot_idx, self()})
-          tid
+        {tid, slot_idx} when is_integer(slot_idx) -> {tid, slot_idx}
+        _ -> nil
+      end
 
-        _ ->
-          nil
+    pool_table =
+      case pool_slot do
+        {tid, _} -> tid
+        nil -> nil
       end
 
     binary_path = Keyword.fetch!(opts, :binary_path)
@@ -265,7 +330,11 @@ defmodule Zigris.Session do
          limits = Keyword.merge(host_policy.limits, Keyword.get(opts, :limits, [])),
          {:ok, max_crashes} <-
            normalize_max_crashes(Keyword.get(limits, :max_crashes, @default_max_crashes)),
-         {:ok, callbacks} <- normalize_callbacks(Keyword.get(opts, :callbacks, %{})) do
+         {:ok, callbacks} <- normalize_callbacks(Keyword.get(opts, :callbacks, %{})),
+         raw_timeout =
+           Keyword.get(opts, :timeout) ||
+             Keyword.get(limits, :call_timeout_ms, @default_call_timeout),
+         {:ok, call_timeout_ms} <- normalize_call_timeout(raw_timeout) do
       struct_map = Wire.normalize_struct_map(Keyword.get(opts, :structs))
       compiled_fns = Enum.map(manifest.functions, &Wire.compile_fn_spec(&1, struct_map))
       fn_by_name = Map.new(compiled_fns, &{&1.name, &1})
@@ -276,10 +345,6 @@ defmodule Zigris.Session do
           MapSet.union(acc, f.declared_errors)
         end)
 
-      call_timeout_ms =
-        Keyword.get(opts, :timeout) ||
-          Keyword.get(limits, :call_timeout_ms, @default_call_timeout)
-
       state = %__MODULE__{
         binary_path: binary_path,
         expected_sha256: expected_sha256,
@@ -289,6 +354,7 @@ defmodule Zigris.Session do
         allowed_errors: allowed_errors,
         uses_shm?: uses_shm?,
         callbacks: callbacks,
+        pool_slot: pool_slot,
         pool_table: pool_table,
         port: nil,
         os_pid: nil,
@@ -314,12 +380,62 @@ defmodule Zigris.Session do
       }
 
       case spawn_and_handshake(state) do
-        {:ok, ready_state} -> {:ok, ready_state}
-        {:error, reason} -> {:stop, reason}
+        {:ok, ready_state} ->
+          register_session!()
+
+          case pool_slot do
+            {tid, slot_idx} -> :ets.insert(tid, {slot_idx, self()})
+            nil -> :ok
+          end
+
+          {:ok, ready_state}
+
+        {:error, reason} ->
+          {:stop, reason}
       end
     else
       {:error, reason} -> {:stop, reason}
     end
+  end
+
+  defp normalize_call_timeout(:infinity), do: {:ok, :infinity}
+  defp normalize_call_timeout(ms) when is_integer(ms) and ms > 0, do: {:ok, ms}
+  defp normalize_call_timeout(other), do: {:error, {:invalid_timeout, other}}
+
+  defp register_session! do
+    table = Application.sessions_table()
+
+    if :ets.whereis(table) == :undefined do
+      _ = Elixir.Application.ensure_all_started(:zigris)
+    end
+
+    if :ets.whereis(table) != :undefined do
+      :ets.insert(table, {self(), true})
+    end
+
+    :ok
+  end
+
+  defp unregister_session(pool_slot) do
+    table = Application.sessions_table()
+
+    if :ets.whereis(table) != :undefined do
+      :ets.delete(table, self())
+    end
+
+    case pool_slot do
+      {tid, slot_idx} ->
+        try do
+          :ets.delete_object(tid, {slot_idx, self()})
+        rescue
+          ArgumentError -> :ok
+        end
+
+      nil ->
+        :ok
+    end
+
+    :ok
   end
 
   @impl true
@@ -336,19 +452,31 @@ defmodule Zigris.Session do
     end
   end
 
-  def handle_call({:drop_handle, %Handle{} = h}, from, state) do
-    req = {:drop_handle, h, {:gen, from}}
-    {:noreply, enqueue_or_dispatch(req, state)}
+  def handle_call({:drop_handle, %Handle{} = h, callers}, from, state) do
+    if reentrant_caller?(callers, state.active_cb_tasks) do
+      {:reply, {:error, :reentrant_deadlock}, state}
+    else
+      req = {:drop_handle, h, {:gen, from}}
+      {:noreply, enqueue_or_dispatch(req, state)}
+    end
   end
 
-  def handle_call(:sys_stats, from, state) do
-    req = {:sys_stats, {:gen, from}}
-    {:noreply, enqueue_or_dispatch(req, state)}
+  def handle_call({:sys_stats, callers}, from, state) do
+    if reentrant_caller?(callers, state.active_cb_tasks) do
+      {:reply, {:error, :reentrant_deadlock}, state}
+    else
+      req = {:sys_stats, {:gen, from}}
+      {:noreply, enqueue_or_dispatch(req, state)}
+    end
   end
 
-  def handle_call(:sys_describe, from, state) do
-    req = {:sys_describe, {:gen, from}}
-    {:noreply, enqueue_or_dispatch(req, state)}
+  def handle_call({:sys_describe, callers}, from, state) do
+    if reentrant_caller?(callers, state.active_cb_tasks) do
+      {:reply, {:error, :reentrant_deadlock}, state}
+    else
+      req = {:sys_describe, {:gen, from}}
+      {:noreply, enqueue_or_dispatch(req, state)}
+    end
   end
 
   @impl true
@@ -370,9 +498,19 @@ defmodule Zigris.Session do
 
   @impl true
   def handle_info({port, {:data, chunk}}, %{port: port} = state) do
+    orig_gen = state.session_gen
+
     case ingest_rx_chunk(state, chunk) do
       {:ok, frames, state} ->
-        state = Enum.reduce(frames, state, &handle_frame/2)
+        state =
+          Enum.reduce_while(frames, state, fn frame, acc ->
+            if acc.session_gen == orig_gen and acc.port == port do
+              {:cont, handle_frame(frame, acc)}
+            else
+              {:halt, acc}
+            end
+          end)
+
         {:noreply, state}
 
       {:error, reason} ->
@@ -462,15 +600,16 @@ defmodule Zigris.Session do
     {:noreply, state}
   end
 
-  def handle_info({:DOWN, ref, :process, pid, reason}, state) do
+  def handle_info({:DOWN, ref, :process, pid, _reason}, state) do
     cond do
-      # Callback Task crashed unexpectedly: send error CALLBACK_REPLY so Zig does not wedge
+      # Callback Task exited before sending :cb_task_done (including :normal early exit):
+      # always send error CALLBACK_REPLY so Zig does not wedge waiting for a reply.
       Map.has_key?(state.cb_monitors, ref) ->
         {cb_info, cb_monitors} = Map.pop(state.cb_monitors, ref)
         active_cb_tasks = Map.delete(state.active_cb_tasks, pid)
         state = %{state | cb_monitors: cb_monitors, active_cb_tasks: active_cb_tasks}
 
-        if reason != :normal and state.session_gen == cb_info.session_gen and state.port != nil do
+        if state.session_gen == cb_info.session_gen and state.port != nil do
           {:ok, frame} = Wire.encode_frame(Wire.frame_callback_reply(), cb_info.cb_id, <<1>>)
           _ = safe_port_command(state.port, frame)
         end
@@ -497,8 +636,16 @@ defmodule Zigris.Session do
 
   @impl true
   def terminate(_reason, state) do
-    # Graceful shutdown closes port + sideband (stdin EOF terminates worker cleanly)
-    terminate_worker(state.port, state.os_pid, state.sideband, false)
+    unregister_session(state.pool_slot)
+
+    Enum.each(state.cb_monitors, fn {ref, %{pid: cb_pid}} ->
+      Process.demonitor(ref, [:flush])
+      Process.exit(cb_pid, :kill)
+    end)
+
+    # Force-kill if a request is wedged in flight; otherwise close port for graceful EOF exit
+    force_kill? = state.in_flight != nil
+    terminate_worker(state.port, state.os_pid, state.sideband, force_kill?)
     :ok
   end
 
@@ -607,21 +754,22 @@ defmodule Zigris.Session do
                               state
                           end
 
-                        {:error, reason, true} ->
-                          # Sideband already received >=1 FD before failing -> respawn clean worker
-                          crash = %Crash{
-                            reason: :eof,
-                            function: fn_spec.name,
-                            message: "Sideband FD transfer failed mid-request: #{inspect(reason)}"
-                          }
+                        {:error, reason, sent_any?} ->
+                          if sent_any? or state.sideband != nil do
+                            # Sideband error may leave the Unix socket broken or desynced -> respawn clean worker
+                            crash = %Crash{
+                              reason: :eof,
+                              function: fn_spec.name,
+                              message: "Sideband FD transfer failed: #{inspect(reason)}"
+                            }
 
-                          state = handle_worker_death(state, crash, force_kill?: true)
-                          reply_to(target, {:error, reason})
-                          state
-
-                        {:error, reason, false} ->
-                          reply_to(target, {:error, reason})
-                          state
+                            state = handle_worker_death(state, crash, force_kill?: true)
+                            reply_to(target, {:error, reason})
+                            state
+                          else
+                            reply_to(target, {:error, reason})
+                            state
+                          end
                       end
                   end
                 after
@@ -655,6 +803,8 @@ defmodule Zigris.Session do
             %{state | next_req_id: bump_req_id(req_id), in_flight: entry}
 
           {:error, _} ->
+            crash = %Crash{reason: :eof, message: "Worker port closed while dropping handle"}
+            state = handle_worker_death(state, crash, force_kill?: true)
             reply_to(target, {:error, :stale_handle})
             state
         end
@@ -675,7 +825,8 @@ defmodule Zigris.Session do
           %{state | next_req_id: bump_req_id(req_id), in_flight: entry}
 
         {:error, _} ->
-          state
+          crash = %Crash{reason: :eof, message: "Worker port closed during handle auto-drop"}
+          handle_worker_death(state, crash, force_kill?: true)
       end
     else
       state
@@ -699,6 +850,8 @@ defmodule Zigris.Session do
             %{state | next_req_id: bump_req_id(req_id), in_flight: entry}
 
           {:error, reason} ->
+            crash = %Crash{reason: :eof, message: "Worker port closed while fetching stats"}
+            state = handle_worker_death(state, crash, force_kill?: true)
             reply_to(target, {:error, reason})
             state
         end
@@ -722,6 +875,8 @@ defmodule Zigris.Session do
             %{state | next_req_id: bump_req_id(req_id), in_flight: entry}
 
           {:error, reason} ->
+            crash = %Crash{reason: :eof, message: "Worker port closed while fetching manifest"}
+            state = handle_worker_death(state, crash, force_kill?: true)
             reply_to(target, {:error, reason})
             state
         end
@@ -796,6 +951,11 @@ defmodule Zigris.Session do
 
   defp handle_frame({@frame_crash, _flags, req_id, payload}, state) do
     crash = decode_crash_payload(payload, req_id, state)
+
+    if state.in_flight != nil do
+      cancel_timer(Map.get(state.in_flight, :timer_ref))
+    end
+
     cancel_timer(state.crash_grace_timer)
 
     grace =
@@ -946,22 +1106,23 @@ defmodule Zigris.Session do
             reply_to(target, {:ok, value})
             drain_wait_queue(state)
 
-          {:error, {:shm_recv_failed, _} = reason} ->
-            # Sideband receive failed -> respawn fresh sideband so future calls cannot desync
-            crash = %Crash{
-              reason: :eof,
-              req_id: req_id,
-              function: fn_spec.name,
-              message: "Sideband SHM receive failed: #{inspect(reason)}"
-            }
-
-            state = handle_worker_death(state, crash, force_kill?: true)
-            reply_to(target, {:error, reason})
-            state
-
           {:error, reason} ->
-            reply_to(target, {:error, reason})
-            drain_wait_queue(state)
+            if fn_spec.uses_shm? and state.sideband != nil do
+              # Any decode failure on an SHM-capable call may leave unread FDs in sideband -> respawn
+              crash = %Crash{
+                reason: :eof,
+                req_id: req_id,
+                function: fn_spec.name,
+                message: "Sideband SHM decode failed: #{inspect(reason)}"
+              }
+
+              state = handle_worker_death(state, crash, force_kill?: true)
+              reply_to(target, {:error, reason})
+              state
+            else
+              reply_to(target, {:error, reason})
+              drain_wait_queue(state)
+            end
         end
 
       %{kind: :drop_handle, req_id: ^req_id, reply_to: target, timer_ref: tref} ->
@@ -1003,11 +1164,25 @@ defmodule Zigris.Session do
 
   defp handle_reply_err(flags, req_id, payload, state) do
     case state.in_flight do
+      %{kind: :call, req_id: ^req_id, reply_to: target, fn_spec: fn_spec, timer_ref: tref} ->
+        cancel_timer(tref)
+        fn_allowed = MapSet.union(@builtin_error_atoms, fn_spec.declared_errors)
+        reason = safe_error_reason(payload, fn_allowed)
+
+        reply =
+          if flags == 1 and fn_spec.fallible? do
+            {:zig_error, reason}
+          else
+            {:error, reason}
+          end
+
+        reply_to(target, reply)
+        drain_wait_queue(%{state | in_flight: nil})
+
       %{req_id: ^req_id, reply_to: target, timer_ref: tref} ->
         cancel_timer(tref)
-        reason = safe_error_reason(payload, state.allowed_errors)
-        reply = if flags == 1, do: {:zig_error, reason}, else: {:error, reason}
-        reply_to(target, reply)
+        reason = safe_error_reason(payload, @builtin_error_atoms)
+        reply_to(target, {:error, reason})
         drain_wait_queue(%{state | in_flight: nil})
 
       _ ->
@@ -1415,31 +1590,63 @@ defmodule Zigris.Session do
     end
   end
 
-  defp recv_sync_frame(port, buf, deadline_ms) do
-    case Wire.decode_one_frame(buf) do
-      {:ok, frame, rest} ->
-        {:ok, frame, rest}
+  defp recv_sync_frame(port, init_buf, deadline_ms) do
+    chunks = if byte_size(init_buf) > 0, do: [init_buf], else: []
+    do_recv_sync_frame(port, chunks, byte_size(init_buf), nil, deadline_ms)
+  end
 
-      :more ->
-        remaining = deadline_ms - System.monotonic_time(:millisecond)
+  defp do_recv_sync_frame(port, chunks, total, needed, deadline_ms) do
+    cond do
+      total >= 12 and (is_nil(needed) or total >= needed) ->
+        flat = chunks |> Enum.reverse() |> IO.iodata_to_binary()
 
-        if remaining <= 0 do
-          {:error, :handshake_timeout}
-        else
-          receive do
-            {^port, {:data, chunk}} ->
-              recv_sync_frame(port, buf <> chunk, deadline_ms)
+        case Wire.decode_one_frame(flat) do
+          {:ok, frame, rest} ->
+            {:ok, frame, rest}
 
-            {^port, {:exit_status, status}} ->
-              {:error, {:exited_during_handshake, status}}
-          after
-            remaining ->
-              {:error, :handshake_timeout}
-          end
+          :more ->
+            case Wire.peek_frame_size(flat) do
+              {:ok, next_needed} ->
+                wait_sync_chunk(port, [flat], byte_size(flat), next_needed, deadline_ms)
+
+              :more ->
+                wait_sync_chunk(port, [flat], byte_size(flat), nil, deadline_ms)
+
+              {:error, reason} ->
+                {:error, reason}
+            end
+
+          {:error, reason} ->
+            {:error, reason}
         end
 
-      {:error, reason} ->
-        {:error, reason}
+      true ->
+        wait_sync_chunk(port, chunks, total, needed, deadline_ms)
+    end
+  end
+
+  defp wait_sync_chunk(port, chunks, total, needed, deadline_ms) do
+    remaining = deadline_ms - System.monotonic_time(:millisecond)
+
+    if remaining <= 0 do
+      {:error, :handshake_timeout}
+    else
+      receive do
+        {^port, {:data, chunk}} ->
+          do_recv_sync_frame(
+            port,
+            [chunk | chunks],
+            total + byte_size(chunk),
+            needed,
+            deadline_ms
+          )
+
+        {^port, {:exit_status, status}} ->
+          {:error, {:exited_during_handshake, status}}
+      after
+        remaining ->
+          {:error, :handshake_timeout}
+      end
     end
   end
 
@@ -1492,16 +1699,17 @@ defmodule Zigris.Session do
   defp terminate_worker(port, os_pid, sideband, force_kill?) do
     close_sideband_quietly(sideband)
 
+    # Kill BEFORE closing the port so BEAM cannot reap os_pid and expose a PID-reuse race
+    if force_kill? and is_integer(os_pid) and os_pid > 0 do
+      kill_os_pid(os_pid)
+    end
+
     if is_port(port) do
       try do
         Port.close(port)
       catch
         _, _ -> :ok
       end
-    end
-
-    if force_kill? and is_integer(os_pid) and os_pid > 0 do
-      kill_os_pid(os_pid)
     end
 
     :ok
@@ -1689,19 +1897,23 @@ defmodule Zigris.Session do
 
   defp verify_binary_provenance(path, expected_sha256) when is_binary(expected_sha256) do
     if File.regular?(path) do
-      actual =
-        File.stream!(path, 65_536)
-        |> Enum.reduce(:crypto.hash_init(:sha256), fn chunk, acc ->
-          :crypto.hash_update(acc, chunk)
-        end)
-        |> :crypto.hash_final()
-        |> Base.encode16(case: :lower)
+      try do
+        actual =
+          File.stream!(path, 65_536)
+          |> Enum.reduce(:crypto.hash_init(:sha256), fn chunk, acc ->
+            :crypto.hash_update(acc, chunk)
+          end)
+          |> :crypto.hash_final()
+          |> Base.encode16(case: :lower)
 
-      if byte_size(actual) == byte_size(expected_sha256) and
-           :crypto.hash_equals(actual, String.downcase(expected_sha256)) do
-        :ok
-      else
-        {:error, {:worker_binary_tampered, expected: expected_sha256, actual: actual}}
+        if byte_size(actual) == byte_size(expected_sha256) and
+             :crypto.hash_equals(actual, String.downcase(expected_sha256)) do
+          :ok
+        else
+          {:error, {:worker_binary_tampered, expected: expected_sha256, actual: actual}}
+        end
+      rescue
+        e in File.Error -> {:error, {:worker_binary_read_failed, path, e.reason}}
       end
     else
       {:error, {:worker_binary_not_found, path}}

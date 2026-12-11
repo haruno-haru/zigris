@@ -15,6 +15,7 @@ defmodule Zigris.Wire do
   @header_size 12
   @max_frame_bytes 64 * 1024 * 1024
   @max_shm_bytes 512 * 1024 * 1024
+  @max_shm_fds_per_call 16
   @max_slice_elements 16 * 1024 * 1024
   @auto_shm_threshold 65_536
   @f32_max 3.4028234663852886e38
@@ -455,18 +456,27 @@ defmodule Zigris.Wire do
   # Reusable ShmBuf passed directly to a standard Zig `[]const u8` parameter (zero-copy!)
   defp encode_value_acc(:bytes, %ShmBuf{resource: res, size: size}, %{sideband: sb}, fds)
        when not is_nil(sb) do
-    tag = :erlang.unique_integer([:positive, :monotonic])
-    {:ok, <<1, tag::64-little, size::64-little>>, [{tag, res, nil} | fds]}
+    if length(fds) >= @max_shm_fds_per_call do
+      {:error, :too_many_shm_buffers, fds}
+    else
+      tag = :erlang.unique_integer([:positive, :monotonic])
+      {:ok, <<1, tag::64-little, size::64-little>>, [{tag, res, nil} | fds]}
+    end
+  end
+
+  defp encode_value_acc(:bytes, %ShmBuf{}, _ctx, fds) do
+    {:error, :shm_sideband_unavailable, fds}
   end
 
   # Plain Elixir binary passed to `[]const u8`:
-  # < 64 KiB -> inline fast path (mode 0); >= 64 KiB with sideband -> automatic zero-copy SHM (mode 1)
+  # < 64 KiB -> inline fast path (mode 0); >= 64 KiB with sideband (up to 16 FDs/call) -> automatic zero-copy SHM (mode 1)
   defp encode_value_acc(:bytes, v, ctx, fds) when is_binary(v) do
     len = byte_size(v)
     sb = Map.get(ctx, :sideband)
 
     cond do
-      len >= @auto_shm_threshold and len <= @max_shm_bytes and not is_nil(sb) ->
+      len >= @auto_shm_threshold and len <= @max_shm_bytes and not is_nil(sb) and
+          length(fds) < @max_shm_fds_per_call ->
         case ShmBuf.from_binary(v) do
           {:ok, %ShmBuf{resource: res, size: size} = tmp} ->
             tag = :erlang.unique_integer([:positive, :monotonic])
@@ -489,19 +499,27 @@ defmodule Zigris.Wire do
 
   defp encode_value_acc(:shm_slice, %ShmBuf{resource: res, size: size}, %{sideband: sb}, fds)
        when not is_nil(sb) do
-    tag = :erlang.unique_integer([:positive, :monotonic])
-    {:ok, <<tag::64-little, size::64-little>>, [{tag, res, nil} | fds]}
+    if length(fds) >= @max_shm_fds_per_call do
+      {:error, :too_many_shm_buffers, fds}
+    else
+      tag = :erlang.unique_integer([:positive, :monotonic])
+      {:ok, <<tag::64-little, size::64-little>>, [{tag, res, nil} | fds]}
+    end
   end
 
   defp encode_value_acc(:shm_slice, bin, %{sideband: sb}, fds)
        when is_binary(bin) and not is_nil(sb) do
-    case ShmBuf.from_binary(bin) do
-      {:ok, %ShmBuf{resource: res, size: size} = tmp} ->
-        tag = :erlang.unique_integer([:positive, :monotonic])
-        {:ok, <<tag::64-little, size::64-little>>, [{tag, res, tmp} | fds]}
+    if length(fds) >= @max_shm_fds_per_call do
+      {:error, :too_many_shm_buffers, fds}
+    else
+      case ShmBuf.from_binary(bin) do
+        {:ok, %ShmBuf{resource: res, size: size} = tmp} ->
+          tag = :erlang.unique_integer([:positive, :monotonic])
+          {:ok, <<tag::64-little, size::64-little>>, [{tag, res, tmp} | fds]}
 
-      {:error, reason} ->
-        {:error, reason, fds}
+        {:error, reason} ->
+          {:error, reason, fds}
+      end
     end
   end
 
@@ -509,8 +527,12 @@ defmodule Zigris.Wire do
 
   defp encode_value_acc(:dmabuf_fd, %DmaBuf{resource: res}, %{sideband: sb}, fds)
        when not is_nil(sb) do
-    tag = :erlang.unique_integer([:positive, :monotonic])
-    {:ok, <<tag::64-little>>, [{tag, res, nil} | fds]}
+    if length(fds) >= @max_shm_fds_per_call do
+      {:error, :too_many_shm_buffers, fds}
+    else
+      tag = :erlang.unique_integer([:positive, :monotonic])
+      {:ok, <<tag::64-little>>, [{tag, res, nil} | fds]}
+    end
   end
 
   defp encode_value_acc(:dmabuf_fd, _, _ctx, fds), do: {:error, :shm_sideband_unavailable, fds}
@@ -761,15 +783,20 @@ defmodule Zigris.Wire do
     dims = for <<d::64-unsigned-little <- dims_bin>>, do: d
     expected_bytes = Enum.reduce(dims, 1, &(&1 * &2)) * elem_bytes
 
-    case decode_value(:bytes, payload_bin, ctx) do
-      {:ok, raw_bin, tail} when byte_size(raw_bin) == expected_bytes ->
-        {:ok, Tensor.hydrate_output(raw_bin, nx_type, List.to_tuple(dims)), tail}
+    if expected_bytes > @max_shm_bytes do
+      {:error, {:tensor_too_large, expected_bytes, max: @max_shm_bytes}}
+    else
+      case decode_value(:bytes, payload_bin, ctx) do
+        {:ok, raw_bin, tail} when byte_size(raw_bin) == expected_bytes ->
+          {:ok, Tensor.hydrate_output(raw_bin, nx_type, List.to_tuple(dims)), tail}
 
-      {:ok, raw_bin, _tail} ->
-        {:error, {:tensor_byte_size_mismatch, expected: expected_bytes, got: byte_size(raw_bin)}}
+        {:ok, raw_bin, _tail} ->
+          {:error,
+           {:tensor_byte_size_mismatch, expected: expected_bytes, got: byte_size(raw_bin)}}
 
-      {:error, _} = err ->
-        err
+        {:error, _} = err ->
+          err
+      end
     end
   end
 

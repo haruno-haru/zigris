@@ -14,6 +14,22 @@ defmodule Zigris.Worker do
     automatically route to the owning worker PID (transparent handle affinity).
   - **Explicit pool calls** (`MyWorker.add(pool, 1, 2)`).
   - **Isolated session calls** (`MyWorker.add(session, 1, 2)`).
+
+  ## Options
+  - `:zig` - path to a `.zig` file (relative to the module file or project root); mutually exclusive with `~Z`
+  - `:policy` - capability policy (`:pure` default, `:unrestricted`, or `[base: :pure, allow: [...], enforcement: :manifest | :best_effort | :kernel]`)
+  - `:optimize` - Zig optimization mode (`:release_safe` default, `:release_fast`, `:release_small`, `:debug`)
+  - `:pool_size` - default worker count for supervised / lazy pools (positive integer)
+  - `:timeout` - default RPC call timeout in ms or `:infinity` (default `5_000`)
+  - `:limits` - session limits such as `[max_crashes: {5, :minute}]`
+  - `:structs` - Elixir struct modules to hydrate matching Zig struct returns
+  - `:profiles` - list of target profile keys from `config :zigris, :profiles` for `mix zigris.build` / `Zigris.Release`
+  - `:otp_app` - OTP application name owning `priv/zigris/workers/<subdir>` in production releases
+  - `:bundled` - custom subdirectory name under `priv/zigris/workers/` (defaults to underscored module name)
+  - `:require_bundled` - when `true`, fails closed if precompiled bundled binaries are absent (disallows dev cache and runtime `:precompiled_dir` overrides)
+  - `:trusted_keys` - PQC public key allowlist (list/map/file path/0-arity fun/MFA) pinned at module level for bundled binary verification
+  - `:watch_files` - additional files tracked via `@external_resource` for recompilation
+  - `:zig_version` - Zig compiler version override
   """
 
   alias Zigris.{Compiler, Handle, Policy, Pool, Precompiled, PQC, Session, Wire}
@@ -31,10 +47,13 @@ defmodule Zigris.Worker do
                     "__manifest__",
                     "__zigris_build__",
                     "__zigris_profiles__",
-                    "__zigris_bundle_subdir__"
+                    "__zigris_bundle_subdir__",
+                    "__zigris_otp_app__"
                   ])
 
-  @valid_fn_ident ~r/^[a-z][a-z0-9_]*$/
+  @valid_fn_ident ~r/\A[a-z][a-z0-9_]*\z/
+  @valid_subdir_regex ~r/\A[a-zA-Z0-9][a-zA-Z0-9._-]*\z/
+  @valid_call_opt_keys [:timeout, :on_event]
 
   @doc """
   Inline Zig source block sigil (zero syntax parsing; compiled identically to `.zig` files).
@@ -80,14 +99,22 @@ defmodule Zigris.Worker do
       explicit_target?(first) ->
         dispatch_call_typed(first, fn_name, rest, [])
 
-      Keyword.keyword?(last) ->
+      valid_call_opts?(last) ->
         wire_args = Enum.slice(all_args, 0, length(all_args) - 1)
         Pool.call_default_typed(mod, opts_fun, fn_name, wire_args, last)
 
       true ->
-        dispatch_call_typed(first, fn_name, rest, [])
+        {:infra_error, {:invalid_call_target_or_options, first, last}}
     end
   end
+
+  defp valid_call_opts?([]), do: true
+
+  defp valid_call_opts?(list) when is_list(list) do
+    Keyword.keyword?(list) and Enum.all?(list, fn {k, _} -> k in @valid_call_opt_keys end)
+  end
+
+  defp valid_call_opts?(_), do: false
 
   @doc false
   def unwrap_direct!({:ok, value}, _fn_name), do: value
@@ -144,7 +171,7 @@ defmodule Zigris.Worker do
   defp explicit_target?({:global, _}), do: true
 
   defp explicit_target?(x) when is_atom(x) and not is_nil(x) and not is_boolean(x) do
-    match?({:ok, _}, Pool.whereis(x)) or GenServer.whereis(x) != nil
+    match?({:ok, _}, Pool.whereis(x)) or Session.session_process?(x)
   end
 
   defp explicit_target?(_), do: false
@@ -159,46 +186,132 @@ defmodule Zigris.Worker do
         mod_trusted_keys,
         safe_opts
       ) do
-    trusted_keys_res =
-      resolve_trusted_keys(
-        Keyword.get(safe_opts, :trusted_keys, mod_trusted_keys) ||
-          Application.get_env(:zigris, :trusted_keys)
-      )
+    has_precompiled_dir? = Keyword.has_key?(safe_opts, :precompiled_dir)
 
-    with {:ok, resolved_keys} <- trusted_keys_res do
-      select_opts =
-        [trusted_keys: resolved_keys]
-        |> then(fn acc ->
-          case Keyword.fetch(safe_opts, :target_profile) do
-            {:ok, tp} -> Keyword.put(acc, :target_profile, tp)
-            :error -> acc
-          end
-        end)
+    cond do
+      require_bundled? and has_precompiled_dir? ->
+        {:error, :precompiled_dir_disallowed_when_require_bundled}
 
-      cond do
-        is_binary(Keyword.get(safe_opts, :precompiled_dir)) ->
-          dir = Keyword.fetch!(safe_opts, :precompiled_dir)
+      has_precompiled_dir? ->
+        dir = Keyword.fetch!(safe_opts, :precompiled_dir)
 
-          with {:ok, selected} <- Precompiled.select_from_dir(dir, select_opts),
+        if is_binary(dir) do
+          with {:ok, resolved_keys} <- resolve_effective_trusted_keys(mod_trusted_keys, safe_opts),
+               select_opts = build_select_opts(resolved_keys, safe_opts),
+               {:ok, selected} <- Precompiled.select_from_dir(dir, select_opts),
                :ok <- verify_selected_contract(selected, build.manifest, host_policy) do
             {:ok, selected.binary_path, selected.binary_sha256, selected.manifest}
           end
+        else
+          {:error, {:invalid_precompiled_dir, dir}}
+        end
 
-        is_atom(otp_app) and not is_nil(otp_app) and bundled_dir_present?(otp_app, bundle_subdir) ->
-          with {:ok, selected} <-
-                 Precompiled.select_bundled(otp_app, bundle_subdir, select_opts),
-               :ok <- verify_selected_contract(selected, build.manifest, host_policy) do
-            {:ok, selected.binary_path, selected.binary_sha256, selected.manifest}
-          end
+      is_atom(otp_app) and not is_nil(otp_app) and bundled_dir_present?(otp_app, bundle_subdir) ->
+        with {:ok, resolved_keys} <- resolve_effective_trusted_keys(mod_trusted_keys, safe_opts),
+             select_opts = build_select_opts(resolved_keys, safe_opts),
+             {:ok, selected} <- Precompiled.select_bundled(otp_app, bundle_subdir, select_opts),
+             :ok <- verify_selected_contract(selected, build.manifest, host_policy) do
+          {:ok, selected.binary_path, selected.binary_sha256, selected.manifest}
+        end
 
-        require_bundled? ->
-          {:error, {:bundled_worker_missing, otp_app, bundle_subdir}}
+      require_bundled? ->
+        {:error, {:bundled_worker_missing, otp_app, bundle_subdir}}
 
-        true ->
-          {:ok, build.binary_path, build.binary_sha256, build.manifest}
-      end
+      true ->
+        {:ok, build.binary_path, build.binary_sha256, build.manifest}
     end
   end
+
+  defp build_select_opts(resolved_keys, safe_opts) do
+    [trusted_keys: resolved_keys]
+    |> then(fn acc ->
+      case Keyword.fetch(safe_opts, :target_profile) do
+        {:ok, tp} -> Keyword.put(acc, :target_profile, tp)
+        :error -> acc
+      end
+    end)
+  end
+
+  defp resolve_effective_trusted_keys(mod_trusted_keys, safe_opts) do
+    app_trusted_keys = Application.get_env(:zigris, :trusted_keys)
+    has_runtime_key? = Keyword.has_key?(safe_opts, :trusted_keys)
+    runtime_keys = Keyword.get(safe_opts, :trusted_keys)
+
+    cond do
+      # Module-pinned trusted_keys cannot be overridden or cleared at runtime
+      mod_trusted_keys != nil and has_runtime_key? ->
+        {:error, :trusted_keys_locked_by_module}
+
+      mod_trusted_keys != nil ->
+        resolve_non_empty_trusted_keys(mod_trusted_keys)
+
+      # App-env trusted_keys cannot be weakened/cleared to nil/empty at runtime
+      app_trusted_keys != nil and has_runtime_key? and runtime_keys in [nil, [], %{}] ->
+        {:error, :no_trusted_pqc_keys}
+
+      has_runtime_key? ->
+        if runtime_keys == nil do
+          {:error, :no_trusted_pqc_keys}
+        else
+          resolve_non_empty_trusted_keys(runtime_keys)
+        end
+
+      app_trusted_keys != nil ->
+        resolve_non_empty_trusted_keys(app_trusted_keys)
+
+      true ->
+        {:ok, nil}
+    end
+  end
+
+  defp resolve_non_empty_trusted_keys(nil), do: {:error, :no_trusted_pqc_keys}
+  defp resolve_non_empty_trusted_keys([]), do: {:error, :no_trusted_pqc_keys}
+
+  defp resolve_non_empty_trusted_keys(fun) when is_function(fun, 0),
+    do: resolve_non_empty_trusted_keys(fun.())
+
+  defp resolve_non_empty_trusted_keys({m, f, a})
+       when is_atom(m) and is_atom(f) and is_list(a),
+       do: resolve_non_empty_trusted_keys(apply(m, f, a))
+
+  defp resolve_non_empty_trusted_keys(path) when is_binary(path) do
+    with {:ok, key} <- PQC.load_public_key(path),
+         :ok <- PQC.validate_trusted_keys([key]) do
+      {:ok, [key]}
+    end
+  end
+
+  defp resolve_non_empty_trusted_keys(keys) when is_map(keys) do
+    with :ok <- PQC.validate_trusted_keys(keys) do
+      {:ok, keys}
+    end
+  end
+
+  defp resolve_non_empty_trusted_keys(list) when is_list(list) do
+    Enum.reduce_while(list, {:ok, []}, fn
+      path, {:ok, acc} when is_binary(path) ->
+        case PQC.load_public_key(path) do
+          {:ok, key} -> {:cont, {:ok, [key | acc]}}
+          {:error, _} = err -> {:halt, err}
+        end
+
+      key, {:ok, acc} when is_map(key) ->
+        case PQC.validate_trusted_keys(key) do
+          :ok -> {:cont, {:ok, [key | acc]}}
+          {:error, _} -> {:halt, {:error, {:invalid_trusted_key_entry, key}}}
+        end
+
+      other, _ ->
+        {:halt, {:error, {:invalid_trusted_key_entry, other}}}
+    end)
+    |> case do
+      {:ok, []} -> {:error, :no_trusted_pqc_keys}
+      {:ok, acc} -> {:ok, Enum.reverse(acc)}
+      err -> err
+    end
+  end
+
+  defp resolve_non_empty_trusted_keys(other), do: {:error, {:invalid_trusted_keys, other}}
 
   defp bundled_dir_present?(otp_app, subdir) do
     try do
@@ -218,43 +331,6 @@ defmodule Zigris.Worker do
         diff: Zigris.Manifest.diff_summary(expected_manifest, selected.manifest)}}
     else
       Policy.check_allowed(host_policy, selected.manifest.policy)
-    end
-  end
-
-  defp resolve_trusted_keys(nil), do: {:ok, nil}
-  defp resolve_trusted_keys(keys) when is_list(keys), do: normalize_trusted_key_list(keys)
-  defp resolve_trusted_keys(keys) when is_map(keys), do: {:ok, keys}
-  defp resolve_trusted_keys(fun) when is_function(fun, 0), do: resolve_trusted_keys(fun.())
-
-  defp resolve_trusted_keys({m, f, a}) when is_atom(m) and is_atom(f) and is_list(a),
-    do: resolve_trusted_keys(apply(m, f, a))
-
-  defp resolve_trusted_keys(path) when is_binary(path) do
-    case PQC.load_public_key(path) do
-      {:ok, key} -> {:ok, [key]}
-      {:error, _} = err -> err
-    end
-  end
-
-  defp resolve_trusted_keys(other), do: {:error, {:invalid_trusted_keys, other}}
-
-  defp normalize_trusted_key_list(list) do
-    Enum.reduce_while(list, {:ok, []}, fn
-      path, {:ok, acc} when is_binary(path) ->
-        case PQC.load_public_key(path) do
-          {:ok, key} -> {:cont, {:ok, [key | acc]}}
-          {:error, _} = err -> {:halt, err}
-        end
-
-      key, {:ok, acc} when is_map(key) ->
-        {:cont, {:ok, [key | acc]}}
-
-      other, _ ->
-        {:halt, {:error, {:invalid_trusted_key_entry, other}}}
-    end)
-    |> case do
-      {:ok, acc} -> {:ok, Enum.reverse(acc)}
-      err -> err
     end
   end
 
@@ -456,12 +532,37 @@ defmodule Zigris.Worker do
     module_timeout = Keyword.get(opts, :timeout)
     otp_app = Keyword.get(opts, :otp_app)
 
+    if default_pool_size != nil and (not is_integer(default_pool_size) or default_pool_size < 1) do
+      raise CompileError,
+        file: src_file,
+        line: src_line,
+        description:
+          "Invalid Zigris `pool_size:` option #{inspect(default_pool_size)} (expected positive integer)."
+    end
+
+    if module_timeout != nil and module_timeout != :infinity and
+         (not is_integer(module_timeout) or module_timeout < 1) do
+      raise CompileError,
+        file: src_file,
+        line: src_line,
+        description:
+          "Invalid Zigris `timeout:` option #{inspect(module_timeout)} (expected positive integer or :infinity)."
+    end
+
     bundle_subdir =
       Keyword.get(opts, :bundled) ||
         env.module
         |> Module.split()
         |> List.last()
         |> Macro.underscore()
+
+    unless is_binary(bundle_subdir) and Regex.match?(@valid_subdir_regex, bundle_subdir) do
+      raise CompileError,
+        file: src_file,
+        line: src_line,
+        description:
+          "Invalid Zigris `bundled:` subdirectory #{inspect(bundle_subdir)} (must match \\A[a-zA-Z0-9][a-zA-Z0-9._-]*\\z)."
+    end
 
     require_bundled? = Keyword.get(opts, :require_bundled, false) == true
     mod_trusted_keys = Keyword.get(opts, :trusted_keys)
@@ -471,7 +572,7 @@ defmodule Zigris.Worker do
         ms when (is_integer(ms) and ms > 0) or ms == :infinity ->
           Keyword.put_new(Keyword.get(opts, :limits, []), :call_timeout_ms, ms)
 
-        _ ->
+        nil ->
           Keyword.get(opts, :limits, [])
       end
 
@@ -506,7 +607,6 @@ defmodule Zigris.Worker do
       @zigris_bundle_subdir unquote(bundle_subdir)
       @zigris_require_bundled unquote(require_bundled?)
       @zigris_trusted_keys unquote(Macro.escape(mod_trusted_keys))
-      @zigris_zig_path unquote(zig_path)
 
       @spec __manifest__() :: Zigris.Manifest.t()
       def __manifest__, do: @zigris_build.manifest
@@ -519,6 +619,9 @@ defmodule Zigris.Worker do
 
       @spec __zigris_bundle_subdir__() :: String.t()
       def __zigris_bundle_subdir__, do: @zigris_bundle_subdir
+
+      @spec __zigris_otp_app__() :: atom() | nil
+      def __zigris_otp_app__, do: @zigris_otp_app
 
       @doc """
       OTP supervision child specification. Add `#{inspect(__MODULE__)}` (or
@@ -537,21 +640,24 @@ defmodule Zigris.Worker do
       @spec start_supervised(keyword()) :: Supervisor.on_start()
       def start_supervised(pool_opts \\ []) do
         safe_opts =
-          pool_opts
-          |> Keyword.take([
-            :name,
-            :size,
-            :timeout,
-            :limits,
-            :callbacks,
-            :structs,
-            :precompiled_dir,
-            :trusted_keys,
-            :target_profile
-          ])
+          @zigris_default_pool_base_opts
+          |> Keyword.merge(
+            Keyword.take(pool_opts, [
+              :name,
+              :size,
+              :pool_size,
+              :timeout,
+              :limits,
+              :callbacks,
+              :structs,
+              :precompiled_dir,
+              :trusted_keys,
+              :target_profile
+            ])
+          )
           |> Keyword.put_new(:name, __MODULE__)
 
-        with {:ok, runtime_opts} <- build_runtime_opts(safe_opts) do
+        with {:ok, runtime_opts} <- __zigris_build_runtime_opts__(safe_opts) do
           Zigris.Pool.start_supervised(runtime_opts)
         end
       end
@@ -570,7 +676,7 @@ defmodule Zigris.Worker do
             :target_profile
           ])
 
-        with {:ok, runtime_opts} <- build_runtime_opts(safe_opts) do
+        with {:ok, runtime_opts} <- __zigris_build_runtime_opts__(safe_opts) do
           Zigris.Session.start_link(runtime_opts)
         end
       end
@@ -578,28 +684,32 @@ defmodule Zigris.Worker do
       @spec start_pool(keyword()) :: {:ok, Zigris.Pool.pool_ref()} | {:error, term()}
       def start_pool(pool_opts \\ []) do
         safe_opts =
-          Keyword.take(pool_opts, [
-            :name,
-            :size,
-            :timeout,
-            :limits,
-            :callbacks,
-            :structs,
-            :precompiled_dir,
-            :trusted_keys,
-            :target_profile
-          ])
+          @zigris_default_pool_base_opts
+          |> Keyword.merge(
+            Keyword.take(pool_opts, [
+              :name,
+              :size,
+              :pool_size,
+              :timeout,
+              :limits,
+              :callbacks,
+              :structs,
+              :precompiled_dir,
+              :trusted_keys,
+              :target_profile
+            ])
+          )
 
-        with {:ok, runtime_opts} <- build_runtime_opts(safe_opts) do
+        with {:ok, runtime_opts} <- __zigris_build_runtime_opts__(safe_opts) do
           Zigris.Pool.start_link(runtime_opts)
         end
       end
 
-      defp default_pool_opts do
-        build_runtime_opts(@zigris_default_pool_base_opts)
+      defp __zigris_default_pool_opts__ do
+        __zigris_build_runtime_opts__(@zigris_default_pool_base_opts)
       end
 
-      defp build_runtime_opts(safe_opts) do
+      defp __zigris_build_runtime_opts__(safe_opts) do
         with {:ok, bin_path, bin_sha, manifest} <-
                Zigris.Worker.resolve_runtime_artifact(
                  @zigris_build,
@@ -626,6 +736,12 @@ defmodule Zigris.Worker do
             structs: merged_structs
           ]
 
+          size_opt =
+            case Keyword.fetch(safe_opts, :size) do
+              {:ok, _} = ok -> ok
+              :error -> Keyword.fetch(safe_opts, :pool_size)
+            end
+
           opts =
             base
             |> then(fn acc ->
@@ -641,7 +757,7 @@ defmodule Zigris.Worker do
               end
             end)
             |> then(fn acc ->
-              case Keyword.fetch(safe_opts, :size) do
+              case size_opt do
                 {:ok, s} -> Keyword.put(acc, :size, s)
                 :error -> acc
               end
@@ -667,16 +783,34 @@ defmodule Zigris.Worker do
       def stop(worker), do: Zigris.Session.stop(worker)
 
       @spec stats() :: {:ok, map()} | {:error, term()}
-      def stats, do: Zigris.Pool.stats_default(__MODULE__, &default_pool_opts/0)
+      def stats, do: Zigris.Pool.stats_default(__MODULE__, &__zigris_default_pool_opts__/0)
 
       @spec stats(GenServer.server() | Zigris.Pool.pool_ref()) :: {:ok, map()} | {:error, term()}
       def stats({:zigris_pool, _, _, _, _} = pool), do: Zigris.Pool.stats(pool)
+
+      def stats(name) when is_atom(name) do
+        case Zigris.Pool.whereis(name) do
+          {:ok, pool} -> Zigris.Pool.stats(pool)
+          :error -> Zigris.Session.stats(name)
+        end
+      end
+
       def stats(worker), do: Zigris.Session.stats(worker)
 
       @spec describe() :: {:ok, Zigris.Manifest.t()}
       def describe, do: {:ok, @zigris_build.manifest}
 
-      @spec describe(GenServer.server()) :: {:ok, Zigris.Manifest.t()} | {:error, term()}
+      @spec describe(GenServer.server() | Zigris.Pool.pool_ref()) ::
+              {:ok, Zigris.Manifest.t()} | {:error, term()}
+      def describe({:zigris_pool, _, _, _, _} = pool), do: Zigris.Pool.describe(pool)
+
+      def describe(name) when is_atom(name) do
+        case Zigris.Pool.whereis(name) do
+          {:ok, pool} -> Zigris.Pool.describe(pool)
+          :error -> Zigris.Session.describe(name)
+        end
+      end
+
       def describe(worker), do: Zigris.Session.describe(worker)
 
       @spec drop_handle(Handle.t()) :: :ok | {:error, term()}
@@ -714,7 +848,7 @@ defmodule Zigris.Worker do
           def unquote(fn_name)() do
             Zigris.Pool.call_default_typed(
               __MODULE__,
-              &default_pool_opts/0,
+              &__zigris_default_pool_opts__/0,
               unquote(fn_str),
               [],
               []
@@ -727,7 +861,7 @@ defmodule Zigris.Worker do
           def unquote(fn_name)(target_or_opts) do
             Zigris.Worker.dispatch_zero_arg_typed(
               __MODULE__,
-              &default_pool_opts/0,
+              &__zigris_default_pool_opts__/0,
               unquote(fn_str),
               target_or_opts
             )
@@ -749,7 +883,7 @@ defmodule Zigris.Worker do
             def unquote(bang_name)() do
               Zigris.Pool.call_default_typed(
                 __MODULE__,
-                &default_pool_opts/0,
+                &__zigris_default_pool_opts__/0,
                 unquote(fn_str),
                 [],
                 []
@@ -762,7 +896,7 @@ defmodule Zigris.Worker do
             def unquote(bang_name)(target_or_opts) do
               Zigris.Worker.dispatch_zero_arg_typed(
                 __MODULE__,
-                &default_pool_opts/0,
+                &__zigris_default_pool_opts__/0,
                 unquote(fn_str),
                 target_or_opts
               )
@@ -794,7 +928,7 @@ defmodule Zigris.Worker do
           def unquote(fn_name)(unquote_splicing(arg_vars)) do
             Zigris.Pool.call_default_typed(
               __MODULE__,
-              &default_pool_opts/0,
+              &__zigris_default_pool_opts__/0,
               unquote(fn_str),
               [unquote_splicing(arg_vars)],
               []
@@ -806,7 +940,7 @@ defmodule Zigris.Worker do
           def unquote(fn_name)(unquote_splicing(ambig_vars)) do
             Zigris.Worker.dispatch_ambiguous_typed(
               __MODULE__,
-              &default_pool_opts/0,
+              &__zigris_default_pool_opts__/0,
               unquote(fn_str),
               [unquote_splicing(ambig_vars)]
             )
@@ -838,7 +972,7 @@ defmodule Zigris.Worker do
             def unquote(bang_name)(unquote_splicing(arg_vars)) do
               Zigris.Pool.call_default_typed(
                 __MODULE__,
-                &default_pool_opts/0,
+                &__zigris_default_pool_opts__/0,
                 unquote(fn_str),
                 [unquote_splicing(arg_vars)],
                 []
@@ -849,7 +983,7 @@ defmodule Zigris.Worker do
             def unquote(bang_name)(unquote_splicing(ambig_vars)) do
               Zigris.Worker.dispatch_ambiguous_typed(
                 __MODULE__,
-                &default_pool_opts/0,
+                &__zigris_default_pool_opts__/0,
                 unquote(fn_str),
                 [unquote_splicing(ambig_vars)]
               )

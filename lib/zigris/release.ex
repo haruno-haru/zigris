@@ -34,6 +34,8 @@ defmodule Zigris.Release do
 
   alias Zigris.{PQC, Precompiled, ShmNif}
 
+  @valid_subdir_regex ~r/\A[a-zA-Z0-9][a-zA-Z0-9._-]*\z/
+
   @doc """
   `Mix.Release` step that builds and bundles configured Zigris worker variants
   and precompiles `zigris_shm_nif.so` into the assembled release.
@@ -48,14 +50,25 @@ defmodule Zigris.Release do
   """
   @spec bundle(struct(), keyword()) :: struct()
   def bundle(%{name: app_name, path: release_path, applications: apps} = release, opts \\ []) do
-    vsn = app_version(apps, app_name, release.version)
-    priv_root = Path.join([release_path, "lib", "#{app_name}-#{vsn}", "priv"])
-
     workers =
       Keyword.get(opts, :workers) ||
         Application.get_env(:zigris, :release_workers, [])
 
-    with {:ok, _manifest_entries} <- bundle_workers(workers, priv_root, opts),
+    priv_resolver = fn worker_mod ->
+      target_app =
+        case worker_otp_app(worker_mod) do
+          a when is_atom(a) and not is_nil(a) ->
+            if Map.has_key?(apps, a), do: a, else: app_name
+
+          _ ->
+            app_name
+        end
+
+      vsn = app_version(apps, target_app, release.version)
+      Path.join([release_path, "lib", "#{target_app}-#{vsn}", "priv"])
+    end
+
+    with {:ok, _manifest_entries} <- bundle_workers(workers, priv_resolver, opts),
          :ok <- maybe_bundle_shm_nif(release, apps, release_path, opts) do
       release
     else
@@ -68,16 +81,25 @@ defmodule Zigris.Release do
   Cross-compiles and optionally PQC-signs a list of `Zigris.Worker` modules (or
   `{worker_module, profile_names}` tuples) into `<priv_root>/zigris/workers/<subdir>/`.
   """
-  @spec bundle_workers([module() | {module(), [atom()]}], String.t(), keyword()) ::
+  @spec bundle_workers(
+          [module() | {module(), [atom()]}],
+          String.t() | (module() -> String.t()),
+          keyword()
+        ) ::
           {:ok, [map()]} | {:error, term()}
-  def bundle_workers(workers, priv_root, opts \\ [])
-      when is_list(workers) and is_binary(priv_root) do
+  def bundle_workers(workers, priv_root_or_fn, opts \\ [])
+      when is_list(workers) and (is_binary(priv_root_or_fn) or is_function(priv_root_or_fn, 1)) do
     explicit_opt = Keyword.get(opts, :optimize)
 
     with {:ok, pqc_keypair} <- resolve_signing_keypair(opts) do
       Enum.reduce_while(workers, {:ok, []}, fn entry, {:ok, acc} ->
         with {:ok, worker_mod, profiles} <- normalize_worker_entry(entry, opts),
              {:ok, source_path, subdir, worker_opt} <- extract_worker_source(worker_mod),
+             priv_root =
+               if(is_function(priv_root_or_fn, 1),
+                 do: priv_root_or_fn.(worker_mod),
+                 else: priv_root_or_fn
+               ),
              out_dir = Path.join([priv_root, "zigris", "workers", subdir]),
              build_opts =
                opts
@@ -104,6 +126,18 @@ defmodule Zigris.Release do
         {:ok, list} -> {:ok, Enum.reverse(list)}
         err -> err
       end
+    end
+  end
+
+  defp worker_otp_app(mod) do
+    case Code.ensure_loaded(mod) do
+      {:module, ^mod} ->
+        if function_exported?(mod, :__zigris_otp_app__, 0),
+          do: mod.__zigris_otp_app__(),
+          else: nil
+
+      _ ->
+        nil
     end
   end
 
@@ -155,9 +189,18 @@ defmodule Zigris.Release do
   end
 
   defp release_erts_include(release) do
-    case Map.get(release, :erts_source) do
-      dir when is_binary(dir) ->
-        inc = Path.join(dir, "include")
+    raw = Map.get(release, :erts_source)
+
+    dir =
+      cond do
+        is_binary(raw) -> raw
+        is_list(raw) and raw != [] -> List.to_string(raw)
+        true -> nil
+      end
+
+    case dir do
+      d when is_binary(d) ->
+        inc = Path.join(d, "include")
         if File.regular?(Path.join(inc, "erl_nif.h")), do: inc, else: nil
 
       _ ->
@@ -169,7 +212,8 @@ defmodule Zigris.Release do
     case System.get_env("CROSSCOMPILE") do
       prefix when is_binary(prefix) and prefix != "" ->
         base = Path.basename(prefix)
-        abi = if String.contains?(base, "musl"), do: "musl", else: "gnu.2.31"
+        musl? = String.contains?(base, "musl")
+        abi = if musl?, do: "musl", else: "gnu.2.31"
 
         cond do
           String.starts_with?(base, "aarch64-") ->
@@ -181,8 +225,15 @@ defmodule Zigris.Release do
           String.starts_with?(base, "riscv64-") ->
             "riscv64-linux-#{abi}"
 
-          String.starts_with?(base, "arm-") or String.starts_with?(base, "armv7") ->
-            if abi == "musl", do: "arm-linux-musleabihf", else: "arm-linux-gnueabihf.2.31"
+          String.starts_with?(base, "arm-") or String.starts_with?(base, "armv") ->
+            hf? = String.contains?(base, "eabihf")
+
+            case {musl?, hf?} do
+              {true, true} -> "arm-linux-musleabihf"
+              {true, false} -> "arm-linux-musleabi"
+              {false, true} -> "arm-linux-gnueabihf.2.31"
+              {false, false} -> "arm-linux-gnueabi.2.31"
+            end
 
           true ->
             nil
@@ -238,7 +289,11 @@ defmodule Zigris.Release do
               mod |> Module.split() |> List.last() |> Macro.underscore()
             end
 
-          {:ok, build.source_path, subdir, Map.get(build, :optimize)}
+          if is_binary(subdir) and Regex.match?(@valid_subdir_regex, subdir) do
+            {:ok, build.source_path, subdir, Map.get(build, :optimize)}
+          else
+            {:error, {:invalid_bundled_subdir, subdir}}
+          end
         else
           {:error, {:not_a_zigris_worker, mod}}
         end

@@ -16,7 +16,7 @@ defmodule Zigris.Policy do
     capability matching between the Elixir host allowlist and the worker manifest.
   - `:best_effort`: enforces manifest matching and applies OS kernel sandboxing
     when available on the host OS.
-  - `:kernel`: requires active OS kernel sandboxing (Landlock/seccomp);
+  - `:kernel`: requires active OS kernel sandboxing (Linux Landlock);
     fails closed when unavailable.
   """
 
@@ -267,7 +267,7 @@ defmodule Zigris.Policy do
   end
 
   defp parse_manifest_grant(%{"kind" => "net", "action" => action, "scope" => scope})
-       when action in ["connect", "bind"] do
+       when action in ["connect", "bind"] and is_binary(scope) and scope != "" do
     {:ok, {:net, String.to_existing_atom(action), scope}}
   end
 

@@ -7,16 +7,16 @@ defmodule Zigris.Edge do
 
   ## End-to-end example
 
-      # 1. Probe Orange Pi Zero 3W hardware, cross-compile on macOS, sign with ML-DSA-87, and deploy
+      # 1. Probe edge hardware, cross-compile locally, sign with ML-DSA-87, and deploy
       {:ok, info} =
-        Zigris.Edge.push(:"nerves@172.31.27.241", MyApp.Vision,
+        Zigris.Edge.push(:"nerves@nerves.local", MyApp.Vision,
           name: :vision,
           pqc_keypair: keypair,
           optimize: :release_fast
         )
 
       # 2. Invoke the deployed ARM64 worker directly
-      out = Zigris.Edge.call!(:"nerves@172.31.27.241", :vision, "relu_scale", [tensor, 2.0])
+      out = Zigris.Edge.call!(:"nerves@nerves.local", :vision, "relu_scale", [tensor, 2.0])
   """
 
   alias Zigris.{Compiler, PQC, Probe, TargetProfile, Worker}
@@ -85,11 +85,12 @@ defmodule Zigris.Edge do
         :limits,
         :callbacks,
         :structs,
-        :deploy_timeout
+        :deploy_timeout,
+        :hot_swap_drain_ms
       ])
 
     if target_node == node() do
-      Receiver.deploy(receiver, bundle_or_bin, deploy_opts)
+      safe_local_call(fn -> Receiver.deploy(receiver, bundle_or_bin, deploy_opts) end)
     else
       with {:ok, wire_bin} <- encode_for_wire(bundle_or_bin) do
         try do
@@ -153,7 +154,7 @@ defmodule Zigris.Edge do
     timeout = Keyword.get(opts, :timeout, 10_000)
 
     if target_node == node() do
-      {:ok, Receiver.list(receiver)}
+      safe_local_call(fn -> {:ok, Receiver.list(receiver)} end)
     else
       try do
         {:ok, :erpc.call(target_node, Receiver, :list, [receiver], timeout)}
@@ -172,7 +173,7 @@ defmodule Zigris.Edge do
     timeout = Keyword.get(opts, :timeout, 10_000)
 
     if target_node == node() do
-      Receiver.stats(receiver, name)
+      safe_local_call(fn -> Receiver.stats(receiver, name) end)
     else
       try do
         :erpc.call(target_node, Receiver, :stats, [receiver, name], timeout)
@@ -192,7 +193,7 @@ defmodule Zigris.Edge do
     timeout = Keyword.get(opts, :timeout, 10_000)
 
     if target_node == node() do
-      Receiver.undeploy(receiver, name)
+      safe_local_call(fn -> Receiver.undeploy(receiver, name) end)
     else
       try do
         :erpc.call(target_node, Receiver, :undeploy, [receiver, name], timeout)
@@ -301,7 +302,7 @@ defmodule Zigris.Edge do
   defp build_compile_opts(opts) do
     base =
       opts
-      |> Keyword.take([:profile, :target, :cpu, :zig_version, :cache_dir, :force])
+      |> Keyword.take([:profile, :target, :cpu, :optimize, :zig_version, :cache_dir, :force])
       |> Keyword.put_new(:optimize, :release_fast)
 
     case Keyword.get(opts, :target_profile) do
@@ -326,4 +327,14 @@ defmodule Zigris.Edge do
   defp encode_for_wire(%Bundle{} = bundle), do: Bundle.encode(bundle)
   defp encode_for_wire(raw) when is_binary(raw), do: {:ok, raw}
   defp encode_for_wire(_), do: {:error, :invalid_edge_bundle}
+
+  defp safe_local_call(fun) do
+    try do
+      fun.()
+    catch
+      :exit, {:noproc, _} -> {:error, :receiver_not_running}
+      :exit, {:timeout, _} -> {:error, :receiver_timeout}
+      :exit, reason -> {:error, {:receiver_exit, reason}}
+    end
+  end
 end
